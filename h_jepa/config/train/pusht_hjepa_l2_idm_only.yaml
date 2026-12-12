@@ -1,0 +1,10 @@
+# Push-T Ablation #3: IDM-Only (No H3 STE, detach split probabilities) on H-JEPA L2.
+defaults:
+- pusht_hjepa_l2_soca96
+- _self_
+
+output_model_name: pusht_hjepa_l2_idm_only
+
+level1:
+  encoder:
+    ste_enabled: false

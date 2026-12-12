@@ -1,0 +1,17 @@
+# Push-T: Uniform-64 coarse floor (m=0, 64 coarse tokens) on H-JEPA L2.
+defaults:
+- pusht_hjepa_l2
+- _self_
+
+output_model_name: pusht_hjepa_l2_uniform64
+
+level1:
+  encoder:
+    type: socajepa
+    scale: ${encoder_scale}
+    mode: uniform_64
+    rope_base: 100.0
+    rope_scale: 8.0
+    gradient_checkpointing: false
+  coarse_idm:
+    enabled: false

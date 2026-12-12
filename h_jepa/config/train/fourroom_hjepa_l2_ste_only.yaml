@@ -1,0 +1,12 @@
+# FourRoom Distractors Ablation #2: STE-Only (No H1/H2 Coarse IDM) on H-JEPA L2.
+defaults:
+- fourroom_hjepa_l2_soca96
+- _self_
+
+output_model_name: fourroom_hjepa_l2_ste_only
+
+level1:
+  coarse_idm:
+    enabled: false
+    lambda_idm: 0.0
+    lambda_gaze: 0.0

@@ -1,0 +1,18 @@
+# Push-T: Random-Split-96 matched-token control (64 coarse + 32 random fine) on H-JEPA L2.
+defaults:
+- pusht_hjepa_l2
+- _self_
+
+output_model_name: pusht_hjepa_l2_rand96
+
+level1:
+  encoder:
+    type: socajepa
+    scale: ${encoder_scale}
+    mode: random_split
+    num_splits: 8
+    rope_base: 100.0
+    rope_scale: 8.0
+    gradient_checkpointing: false
+  coarse_idm:
+    enabled: false

@@ -1,0 +1,27 @@
+# FourRoom Distractors: socaJEPA-96 (QuadTree-B Append, H1/H2 IDM + H3 STE) on H-JEPA L2.
+defaults:
+- fourroom_hjepa_l2
+- _self_
+
+output_model_name: fourroom_hjepa_l2_soca96
+
+level1:
+  encoder:
+    type: socajepa
+    scale: ${encoder_scale}
+    mode: quadtree_b
+    num_splits: 8
+    num_rand_splits: 2
+    scout_dim: 96
+    scout_depth: 2
+    scout_heads: 3
+    ste_enabled: true
+    rope_base: 100.0
+    rope_scale: 8.0
+    gradient_checkpointing: false
+  coarse_idm:
+    enabled: true
+    lambda_idm: 0.1
+    lambda_gaze: 0.02
+    score_hidden_dim: 128
+    act_hidden_dim: 192

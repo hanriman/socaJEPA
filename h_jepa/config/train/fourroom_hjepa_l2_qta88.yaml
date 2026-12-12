@@ -1,0 +1,10 @@
+# FourRoom Distractors Ablation #1: QuadTree-A Replace (88 tokens) on H-JEPA L2.
+defaults:
+- fourroom_hjepa_l2_soca96
+- _self_
+
+output_model_name: fourroom_hjepa_l2_qta88
+
+level1:
+  encoder:
+    mode: quadtree_a

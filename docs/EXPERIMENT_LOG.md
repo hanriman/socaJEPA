@@ -4,6 +4,15 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-12 — Kaggle Python 3.13 Fix (`uv` Python 3.11 `.venv`) & Separated Notebook Config Cells
+
+### Mistakes Caught & Fixed
+- **Kaggle default Python 3.13.16 rejected `h-jepa` (`requires-python = ">=3.11,<3.12"`):** Running `pip install -e ".[train,env]"` directly against Kaggle's system Python 3.13 failed immediately (and `stable-worldmodel`'s `labmaze` has no prebuilt Python 3.13 wheels).
+- **Fix:** Updated all 8 Kaggle & Colab notebooks to install `uv` + `zstd`, create an isolated **Python 3.11 `.venv`** inside `<REPO_DIR>/.venv` via `uv venv --python 3.11`, install `.[train,env]` + `pytest` into it, prepend `.venv/bin` to `PATH`, and invoke `VENV_PY` / `VENV_PYTEST` for every training, eval, profiling, and probing command.
+- **Notebook UX:** Separated all user-editable global configuration variables into a documented **Cell 1 (`User Configuration`)** across all 8 notebooks.
+
+---
+
 ## 2026-12-12 — Kaggle End-of-Session Zip Export & `kaggle/test/` Smoke Notebooks (`5665e83`, `e7e0b5f`)
 
 ### What Was Done

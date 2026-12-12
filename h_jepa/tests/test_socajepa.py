@@ -498,9 +498,12 @@ def test_coarse_idm_breaks_static_wall_symmetry():
     actions = torch.randn(B, T, 4)
     out = idm(f, gaze_logits, actions)
 
-    # Moving agent cell must strictly beat every static wall cell from initialization.
+    # Moving agent cell must strictly beat every static wall cell from initialization
+    # and break the 64-way softmax dilution barrier (ln 64 = 4.16).
     w_mean = out["w_idm"].mean(dim=(0, 1))  # (64,)
-    assert float(w_mean[agent_cell]) > float(w_mean[wall_cells].max()) * 2.0
+    assert float(w_mean[agent_cell]) > float(w_mean[wall_cells].max()) * 10.0
+    assert float(out["idm_max_weight"]) > 0.30
+    assert float(out["idm_entropy"]) < 2.5
 
     # Verify all trainable IDM params (including motion_scale) and gaze_logits get finite grads.
     total = out["idm_loss"] + 0.2 * out["gaze_kl_loss"]

@@ -22,9 +22,11 @@ class CoarseAttentionIDM(nn.Module):
     Scores each coarse cell from temporal-change features ``[delta, |delta|]`` (where
     ``delta = F_{t+1} - F_t``) without a leading LayerNorm that would erase the magnitude
     gap between static walls (``delta ≈ 0``) and moving entities (``delta != 0``), plus a
-    learnable ``motion_scale * log1p(rms(delta))`` prior. Pools ``[F_t, delta]`` with
-    ``w_t^IDM = softmax(s_t)`` to regress the ego action ``a_t`` (so uncontrollable
-    moving distractors are down-weighted while controllable ego entities are amplified).
+    learnable ``motion_scale * rel_motion`` prior where ``rel_motion`` is the per-frame
+    z-score of ``rms(delta)`` across the 64 coarse cells (clamped to ``[-4, 8]``, safely
+    zero on motionless frames). This breaks the 64-way softmax dilution barrier (~ln 63 =
+    4.14 nats) so ``w_t^IDM`` focuses on moving entities from step 0, allowing ``act_mlp``
+    to rapidly amplify ego-controllable entities and suppress uncontrollable distractors.
     """
 
     def __init__(
@@ -33,7 +35,7 @@ class CoarseAttentionIDM(nn.Module):
         action_dim: int = 10,
         score_hidden_dim: int = 128,
         act_hidden_dim: int = 192,
-        init_motion_scale: float = 2.0,
+        init_motion_scale: float = 1.0,
     ):
         super().__init__()
         pair_dim = int(scout_dim) * 2
@@ -56,7 +58,7 @@ class CoarseAttentionIDM(nn.Module):
             nn.Linear(act_hidden_dim, self.action_dim),
         )
         self.apply(init_module_weights)
-        # Keep initial learned score delta mild so the motion prior breaks static-wall symmetry cleanly.
+        # Keep initial learned score delta mild so the relative-motion prior breaks static-wall symmetry.
         nn.init.normal_(self.score_mlp[-1].weight, std=0.01)
         nn.init.zeros_(self.score_mlp[-1].bias)
 
@@ -93,10 +95,11 @@ class CoarseAttentionIDM(nn.Module):
             f_tp1 = scout_feats[:, 1:].float()  # (B, T-1, C, D)
             delta = f_tp1 - f_t  # (B, T-1, C, D)
 
-            # H1: temporal-change attention-pooled coarse IDM
+            # H1: relative-motion temporal-change attention-pooled coarse IDM
             score_in = torch.cat([delta, delta.abs()], dim=-1)  # (B, T-1, C, 2D)
-            motion_mag = torch.log1p(delta.pow(2).mean(dim=-1).add(1e-8).sqrt())  # (B, T-1, C)
-            scores = self.score_mlp(score_in).squeeze(-1) + self.motion_scale.float() * motion_mag
+            mag = delta.pow(2).mean(dim=-1).add(1e-8).sqrt()  # (B, T-1, C)
+            rel_motion = ((mag - mag.mean(dim=-1, keepdim=True)) / mag.std(dim=-1, keepdim=True).clamp_min(1e-3)).clamp(-4.0, 8.0)
+            scores = self.score_mlp(score_in).squeeze(-1) + self.motion_scale.float() * rel_motion
             w_idm = torch.softmax(scores, dim=-1)  # (B, T-1, C)
 
             act_pair = torch.cat([f_t, delta], dim=-1)  # (B, T-1, C, 2D)

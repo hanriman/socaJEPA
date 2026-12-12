@@ -4,6 +4,19 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-12 — Fix Kaggle `stdout` Pipe Deadlock (`run_cmd`) & H1 64-Way Softmax Dilution Barrier
+
+### Root Causes Found
+1. **Kaggle `0% CPU / 0% GPU` hang in `eval.py`, `probe_latents.py`, and `viz_socajepa.py`:**
+   - Caught red-handed in `viz_socajepa.py` line 125 (`print(f"Saved QuadTree split overlay to {out_path}")`): `subprocess.run([...])` inheriting Kaggle Jupyter's OS `fd 1` pipe blocks forever inside child `print(...)` once the `64 KB` pipe buffer fills.
+   - **Fix:** Added a streaming `run_cmd(cmd, env=None)` helper (`subprocess.Popen(..., stdout=PIPE, stderr=STDOUT)` draining line-by-line into IPython's `sys.stdout`) across all 8 Kaggle & Colab notebooks (AST-validated). Also restores live `stdout` streaming (`tasks 0-1: success_rate ...`, `[Efficiency]` lines, `bench_vram_speed.py` tables, X-ray JSON).
+2. **H1 `CoarseAttentionIDM` 64-way softmax dilution (`idm_entropy = 4.153 ≈ ln 64`, `idm_max_weight = 0.026`, `gaze_head_grad_norm = 4.13e-7`):**
+   - Diagnosed from 3-epoch `metrics.csv` (`2,139` steps) and confirmed via local synthetic FourRoom simulation: `TinyCoarseScout` `delta RMS` is `0.00035` on static walls/floor vs. `0.521` on the moving 7px red dot (`1,500×` ratio!), **but** `2.0 * log1p(0.521) = 0.84` into a 64-way softmax only yields `exp(0.84) / (63 + exp(0.84)) = 0.035` (`96.5%` background dilution!), starving both `act_mlp` and `gaze_kl_loss`.
+   - **Fix ([coarse_idm.py](../h_jepa/models/socajepa/coarse_idm.py)):** Normalized per-cell motion `mag = rms(delta)` by its per-frame mean/std across the 64 coarse cells: `rel_motion = ((mag - mean) / std.clamp_min(1e-3)).clamp(-4.0, 8.0)` with learnable `motion_scale` (`init = 1.0`).
+   - **Local Synthetic Verification (40 steps, red agent + blue distractor + static walls):** `idm_max_weight` jumped from `0.026 → 0.490` at step 0 (`H_idm: 4.15 → 1.92`), `gaze_head_grad_norm` jumped `11,000×–44,000×` (`4.13e-7 → 1.84e-2`), and single-frame `gaze_top8_agent` hit **`93.8%` in 40 steps** (up from `11.85%` after 2,139 steps!).
+
+---
+
 ## 2026-12-12 — Fix `val_dataloader` Fork-After-CUDA `SIGABRT` (`c10::TensorImpl::~TensorImpl()`)
 
 ### Root Cause

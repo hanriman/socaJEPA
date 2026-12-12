@@ -4,6 +4,28 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-12 — First Kaggle `T4 x2` Smoke Run & Full End-to-End Script/Notebook Audit
+
+### Empirical Milestone
+- **FourRoom Mini (`100k` transitions, `1` epoch, `T4 x2` DDP, `batch_size=64/GPU` = `128` global, `SyncBatchNorm=True`, `16-mixed`, no gradient checkpointing)** trained cleanly in **`581.8s` (`9.70 min`)** with zero OOMs, and 5-task closed-loop `eval.py` (`FourRoomDistractors-v0`) completed end-to-end!
+- Added `GpuVramAndThroughputCallback` (`h_jepa/models/socajepa/callbacks.py`) to log step/epoch GPU VRAM (`alloc`, `peak_alloc`, `peak_reserved`), `step_ms`, and `epoch_sec` into Lightning metrics and `<run_dir>/train_efficiency.json`.
+
+### Mistakes Caught & Fixed (Full Pipeline Audit)
+1. **CPU device check in `GpuVramAndThroughputCallback` (`5c5641c`):** Calling `torch.cuda.reset_peak_memory_stats(pl_module.device)` when `pl_module.device == cpu` inside a GPU environment raised `ValueError: Expected a cuda device, but got: cpu`. Guarded all CUDA stats calls with `torch.cuda.is_available() and torch.device(device).type == "cuda"` and enabled `sync_dist=True` on epoch-end system logs.
+2. **Stale `droid_eval` import in `h_jepa/eval.py` (`ca661a1`):** Pruned DROID eval left `from droid_eval import run_clip_eval` at top of `eval.py`. Removed.
+3. **Missing `hdf5plugin` before `h5py` (`1937534` + `add_pusht_block_ori.py`):** Reading Blosc/LZ4-compressed HDF5 datasets failed with `OSError: can't open directory (/usr/local/lib/plugin)`. Added `import hdf5plugin` before `import h5py` in `h_jepa/scripts/probe_latents.py`, `h_jepa/scripts/viz_socajepa.py`, and `scripts/data/add_pusht_block_ori.py`.
+4. **`check_h3_ste_grad` inside `@torch.no_grad()` (`probe_latents.py`):** Decorating `evaluate_checkpoint` with `@torch.no_grad()` caused `loss.backward()` inside `check_h3_ste_grad` to fail with `RuntimeError: element 0 of tensors does not require grad`. Scoped `@torch.no_grad()` strictly to `_encode_frames`, wrapped `check_h3_ste_grad` in `torch.enable_grad()` with temporary `requires_grad_(True)` restoration.
+5. **Cross-environment probing & visualization edge cases (`probe_latents.py`, `viz_socajepa.py`):**
+   - Added AntMaze `FusionEncoder` support (`pixel_encoder.encode_info`) when `proprio` is absent.
+   - Fixed FourRoom `_xy_to_coarse_cell` to normalize by exact `224.0` pixel bounds (`FourRoomEnv.IMG_SIZE = 224`) instead of batch max.
+   - Added Push-T `state` fallback (`agent_xy = state[:, 0:2]`, `block_xy = state[:, 2:4]`) and Cube `observation` fallback (`block_pos = obs[:, 19:22]`, `effector_pos = obs[:, 12:15]`, `block_ori = obs[:, 22:28]`).
+   - Made `viz_socajepa.py` skip gracefully on `Uniform-64`/`Uniform-256` checkpoints (no `split_indices_0`), guard `n_rows = len(frames) // 2`, and handle both `uint8` and float pixel ranges.
+6. **Push-T validation `block_ori` & `PYTHON` env in dataset scripts:** Updated `scripts/download_datasets.sh` and `notebooks/kaggle/test/pusht_10k_smoke_test.ipynb` to run idempotent `add_pusht_block_ori.py` on **both** `pusht_expert_train.h5` and `pusht_expert_val.h5` (since `base/pusht.yaml` loads `block_ori` on both splits) and respect `${PYTHON:-python}` (`VENV_PY`).
+7. **Eliminated DDP NCCL barrier timeout / T4 OOM risk & Colab duplicate 50-task eval:** Disabled in-trainer `planning_eval.run_on_train_end` and `final_probing_decoding_eval` inside `main_hjepa.py` across the full Kaggle & Colab notebooks, running `eval.py` once in a clean standalone single-GPU cell immediately after training exits.
+8. **Verification Expanded (`30/30` tests passing):** Added `test_probe_latents_helpers_and_h3_grad_inside_no_grad` and `test_all_soca_configs_ddp_zero_unused_params` verifying all 11 Hydra configs perform full 2-level forward + backward with **zero unused trainable parameters** (DDP-safe) and all finite gradients.
+
+---
+
 ## 2026-12-12 — Kaggle Python 3.13 Fix (`uv` Python 3.11 `.venv`), Trainer YAML Keys & Separated Config Cells
 
 ### Mistakes Caught & Fixed

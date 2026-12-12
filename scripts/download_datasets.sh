@@ -7,6 +7,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HJEPA_HOME="${HJEPA_HOME:-$HOME/.stable_worldmodel}"
 ENVS="${ENVS:-fourroom}"
+PYTHON="${PYTHON:-python}"
 mkdir -p "$HJEPA_HOME"
 
 for env in $ENVS; do
@@ -30,14 +31,15 @@ for env in $ENVS; do
       if [[ ! -f "$HJEPA_HOME/pusht_expert_train.h5" ]]; then
         unzstd "$HJEPA_HOME/pusht_expert_train.h5.zst" -o "$HJEPA_HOME/pusht_expert_train.h5"
       fi
-      python "$REPO_ROOT/scripts/data/add_pusht_block_ori.py" "$HJEPA_HOME/pusht_expert_train.h5"
+      "$PYTHON" "$REPO_ROOT/scripts/data/add_pusht_block_ori.py" \
+        "$HJEPA_HOME/pusht_expert_train.h5" "$HJEPA_HOME/pusht_expert_val.h5"
       ;;
     cube)
       echo "[cube] Downloading cube_single_expert.tar.zst and splitting train/val..."
       hf download quentinll/lewm-cube --repo-type dataset --local-dir "$HJEPA_HOME" --include "*.zst"
       if [[ ! -f "$HJEPA_HOME/cube_single_expert_train.h5" ]]; then
         tar -I unzstd -xf "$HJEPA_HOME/cube_single_expert.tar.zst" -C "$HJEPA_HOME"
-        HJEPA_HOME="$HJEPA_HOME" python "$REPO_ROOT/scripts/data/split_cube.py"
+        HJEPA_HOME="$HJEPA_HOME" "$PYTHON" "$REPO_ROOT/scripts/data/split_cube.py"
       fi
       ;;
     *)

@@ -309,3 +309,76 @@ def test_vram_and_throughput_callback_writes_summary(tmp_path):
     data = json.loads(out_file.read_text())
     assert data["epochs"][0]["num_steps"] == 1
 
+
+def test_probe_latents_helpers_and_h3_grad_inside_no_grad():
+    import numpy as np
+    from scripts.probe_latents import _encode_pixel_batch, _xy_to_coarse_cell, check_h3_ste_grad
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg_ant = compose(config_name="ant_hjepa_l2_soca96")
+    wm_ant, _ = create_world_model(cfg_ant)
+    wm_ant.eval()
+
+    # Works on FusionEncoder (AntMaze) without requiring proprio stream, even when frozen
+    for p in wm_ant.parameters():
+        p.requires_grad_(False)
+    with torch.no_grad():
+        out = _encode_pixel_batch(wm_ant.get_level(1), torch.randn(2, 3, 64, 64))
+        assert out["embed"].shape[0] == 2
+        assert out["split_indices"].shape == (2, 8)
+        # Must succeed even when called inside torch.no_grad() on a frozen model!
+        h3_grad = check_h3_ste_grad(wm_ant, 64, torch.device("cpu"))
+        assert h3_grad is not None and h3_grad > 0.0
+    assert all(not p.requires_grad for p in wm_ant.parameters())
+
+    # FourRoom [0, 224] pixel coords & Push-T [0, 512] coords map to exact coarse cells
+    c_fr = _xy_to_coarse_cell(np.array([[10.0, 10.0], [210.0, 210.0]]), "fourroom")
+    assert list(c_fr) == [0, 63]
+    c_pt = _xy_to_coarse_cell(np.array([[20.0, 20.0], [490.0, 490.0]]), "pusht")
+    assert list(c_pt) == [0, 63]
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "fourroom_hjepa_l2_soca96",
+        "fourroom_hjepa_l2_uniform64",
+        "fourroom_hjepa_l2_rand96",
+        "fourroom_hjepa_l2_qta88",
+        "fourroom_hjepa_l2_ste_only",
+        "pusht_hjepa_l2_soca96",
+        "pusht_hjepa_l2_uniform64",
+        "pusht_hjepa_l2_rand96",
+        "pusht_hjepa_l2_idm_only",
+        "cube_hjepa_l2_soca96",
+        "ant_hjepa_l2_soca96",
+    ],
+)
+def test_all_soca_configs_ddp_zero_unused_params(config_name):
+    """Every socaJEPA/ablation config must give every trainable param a finite grad (DDP-safe)."""
+    from scripts.bench_vram_speed import _make_synthetic_batch
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(config_name=config_name)
+    wm, losses = create_world_model(cfg)
+    wm.train()
+    mod = SimpleNamespace(model=wm, global_step=1, log_dict=lambda *a, **kw: None, **losses)
+    batch = _make_synthetic_batch(cfg, batch_size=2, device=torch.device("cpu"))
+    out = hjepa_forward(mod, batch, "train", cfg, normalize_batch=lambda b: None)
+    loss = out["loss"]
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    unused = [name for name, p in wm.named_parameters() if p.requires_grad and p.grad is None]
+    assert not unused, f"{config_name} has unused params (would crash DDP): {unused[:10]}"
+    non_finite = [
+        name for name, p in wm.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()
+    ]
+    assert not non_finite, f"{config_name} has non-finite grads: {non_finite[:10]}"
+
+
+

@@ -7,6 +7,7 @@ continuous function of the pose. Idempotent: skips files that already have the c
 
 from pathlib import Path
 
+import hdf5plugin  # noqa: F401 - registers Blosc/LZ4/Zstd HDF5 filters
 import h5py
 import numpy as np
 

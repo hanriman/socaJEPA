@@ -1,7 +1,7 @@
 """Qualitative 2-level QuadTree split overlay visualizer for socaJEPA checkpoints.
 
 Renders an 8x8 coarse grid and highlights the m=8 selected fine-split cells (with 2x2
-quadrant subdivisions) alongside the single-frame gaze heatmap on live o_t and goal o_goal.
+quadrant subdivisions) on live observations o_t and goal frames o_goal.
 """
 
 from __future__ import annotations
@@ -28,12 +28,13 @@ def _draw_quadtree_overlay(ax, img_hwc: np.ndarray, split_cells: np.ndarray, tit
 
     H, W = img_hwc.shape[:2]
     cell_h, cell_w = H / grid, W / grid
-    ax.imshow(img_hwc)
-    # Draw subtle 8x8 coarse grid
+    disp = img_hwc
+    if disp.dtype != np.uint8 and float(np.max(disp)) > 1.5:
+        disp = np.clip(disp, 0, 255).astype(np.uint8)
+    ax.imshow(disp)
     for g in range(1, grid):
         ax.axhline(g * cell_h, color="white", linewidth=0.4, alpha=0.35)
         ax.axvline(g * cell_w, color="white", linewidth=0.4, alpha=0.35)
-    # Highlight m selected fine-split cells and their 2x2 fine quadrant borders
     for cell in split_cells:
         r, c = int(cell) // grid, int(cell) % grid
         y0, x0 = r * cell_h, c * cell_w
@@ -83,15 +84,33 @@ def visualize_splits(
                 frames.append(img)
                 labels.append(tag)
 
-    px_chw = np.stack([np.transpose(im, (2, 0, 1)) for im in frames], axis=0)
-    px_t = torch.from_numpy(px_chw).to(device).float() / 255.0
-    px_norm = (px_t - IMAGENET_MEAN.to(device)) / IMAGENET_STD.to(device)
-    out = l1.encode({"pixels": px_norm.unsqueeze(1)}, key="pixels")
-    if "split_indices_0" not in out:
-        raise ValueError("Checkpoint encoder does not expose split_indices_0 (not a split tokenizer).")
-    splits = out["split_indices_0"].squeeze(1).cpu().numpy()
+    if not frames:
+        print("Skipping split overlay: no frames found in HDF5.")
+        return
 
-    n_rows = num_samples
+    px_chw = np.stack([np.transpose(im, (2, 0, 1)) for im in frames], axis=0)
+    px_t = torch.from_numpy(px_chw).to(device)
+    if px_t.dtype == torch.uint8:
+        px_t = px_t.float() / 255.0
+    else:
+        px_t = px_t.float()
+        if px_t.numel() > 0 and float(px_t.max().item()) > 1.5:
+            px_t = px_t / 255.0
+    px_norm = (px_t - IMAGENET_MEAN.to(device)) / IMAGENET_STD.to(device)
+    info = {"pixels": px_norm.unsqueeze(1)}
+    if hasattr(l1.encoder, "pixel_encoder"):
+        enc_out = l1.encoder.pixel_encoder.encode_info(info, key="pixels", allow_cls_token=True)
+        splits_t = enc_out.get("split_indices")
+    else:
+        out = l1.encode(info, key="pixels")
+        splits_t = out["split_indices_0"].squeeze(1) if "split_indices_0" in out else None
+
+    if splits_t is None:
+        print("Skipping split overlay: checkpoint does not use a split tokenizer (e.g. Uniform-64/256).")
+        return
+    splits = splits_t.cpu().numpy()
+
+    n_rows = len(frames) // 2
     fig, axes = plt.subplots(n_rows, 2, figsize=(7, 3.2 * n_rows), dpi=150)
     if n_rows == 1:
         axes = axes[None, :]

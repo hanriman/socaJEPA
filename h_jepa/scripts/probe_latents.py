@@ -1,11 +1,10 @@
-"""Offline X-ray probing, SADL health diagnostics, HS=1 rollout NMSE, and Gaze Recall / Distractor Split Rate.
+"""Offline X-ray probing, SADL health diagnostics, and Gaze Recall / Distractor Split Rate.
 
 Evaluates saved H-JEPA / socaJEPA checkpoints (*_object.ckpt) on validation HDF5 datasets:
-- Episode-disjoint GroupKFold-5 Ridge R^2 on pre-projector H and post-projector Z1/Z2.
+- Episode-disjoint GroupKFold-5 Ridge R^2 on pre-projector H and post-projector Z1.
 - Read-only SADL representation health: erank(H), erank(Z), f_H, off-diag cosine, status (N/O/D/C).
-- Planner-matched HS=1 open-loop rollout NMSE at H in {2, 10, 20}.
 - Gaze Entity Cell Recall (on live o_t and goal o_goal) and Distractor Split Rate (Stage-0 Gate #4).
-- Optional H3 STE gradient check (with lambda_gaze=0) for Stage-0 Gate #2.
+- H3 STE gradient check (with lambda_gaze=0) for Stage-0 Gate #2.
 
 Example:
     python h_jepa/scripts/probe_latents.py \
@@ -23,7 +22,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 HJEPA_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = HJEPA_DIR.parent
@@ -42,6 +40,8 @@ def _normalize_pixels(imgs: torch.Tensor) -> torch.Tensor:
         imgs = imgs.float() / 255.0
     else:
         imgs = imgs.float()
+        if imgs.numel() > 0 and float(imgs.max().item()) > 1.5:
+            imgs = imgs / 255.0
     mean = IMAGENET_MEAN.to(device=imgs.device, dtype=imgs.dtype)
     std = IMAGENET_STD.to(device=imgs.device, dtype=imgs.dtype)
     return (imgs - mean) / std
@@ -81,13 +81,12 @@ def _ridge_groupkfold_r2(
 def _xy_to_coarse_cell(xy: np.ndarray, env: str, coarse_grid: int = 8) -> np.ndarray:
     """Map continuous entity (x, y) into coarse cell index 0..63."""
     if env == "fourroom":
-        # FourRoom coordinates live in [0, 1] x [0, 1] (or normalized pixel space).
-        lo, hi = xy.min(axis=0), xy.max(axis=0)
-        if hi.max() <= 1.05 and lo.min() >= -0.05:
+        # FourRoomDistractors coordinates are in [0, 224] pixel space (col=x, row=y).
+        if float(np.max(xy)) <= 1.05 and float(np.min(xy)) >= -0.05:
             nx, ny = np.clip(xy[:, 0], 0.0, 0.9999), np.clip(xy[:, 1], 0.0, 0.9999)
         else:
-            nx = np.clip((xy[:, 0] - lo[0]) / max(hi[0] - lo[0], 1e-6), 0.0, 0.9999)
-            ny = np.clip((xy[:, 1] - lo[1]) / max(hi[1] - lo[1], 1e-6), 0.0, 0.9999)
+            nx = np.clip(xy[:, 0] / 224.0, 0.0, 0.9999)
+            ny = np.clip(xy[:, 1] / 224.0, 0.0, 0.9999)
     elif env == "pusht":
         # Push-T arena is 512x512 px.
         nx = np.clip(xy[:, 0] / 512.0, 0.0, 0.9999)
@@ -116,26 +115,52 @@ def _find_soca_vit(wm) -> SocaViT | None:
     return None
 
 
+def _encode_pixel_batch(l1, batch_px: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Encode a batch of pixel frames ``(B, 3, H, W)`` for both ProjectedEncoder and FusionEncoder."""
+    info = {"pixels": batch_px.unsqueeze(1)}
+    if hasattr(l1.encoder, "pixel_encoder"):
+        # AntMaze FusionEncoder: run pixel_encoder directly when proprio is absent.
+        enc_out = l1.encoder.pixel_encoder.encode_info(info, key="pixels", allow_cls_token=True)
+        return {
+            "embed": enc_out["embed"],
+            "pre_proj": enc_out.get("pre_proj", enc_out["embed"]),
+            "split_indices": enc_out.get("split_indices"),
+        }
+    out = l1.encode(info, key="pixels")
+    return {
+        "embed": out["embed_0"].squeeze(1),
+        "pre_proj": out.get("pre_proj_0", out["embed_0"]).squeeze(1),
+        "split_indices": out["split_indices_0"].squeeze(1) if "split_indices_0" in out else None,
+    }
+
+
 def check_h3_ste_grad(wm, img_size: int, device: torch.device) -> float | None:
     """Gate #2 check: measure ||grad_{g_phi} L_WM|| from H3 STE alone (no IDM/KL)."""
     soca = _find_soca_vit(wm)
     if soca is None or soca.tokenizer.gaze_head is None:
         return None
     was_training = soca.training
-    soca.train()
-    soca.zero_grad(set_to_none=True)
-    x = torch.randn(2, 3, img_size, img_size, device=device)
-    out = soca(x)
-    loss = out.last_hidden_state[:, 0].pow(2).mean()
-    loss.backward()
-    grads = [p.grad.detach().float() for p in soca.tokenizer.gaze_head.parameters() if p.grad is not None]
-    norm = float(torch.sqrt(sum((g * g).sum() for g in grads)).item()) if grads else 0.0
-    soca.zero_grad(set_to_none=True)
-    soca.train(was_training)
+    prev_req_grad = [(p, p.requires_grad) for p in soca.parameters()]
+    try:
+        for p, _ in prev_req_grad:
+            p.requires_grad_(True)
+        with torch.enable_grad():
+            soca.train()
+            soca.zero_grad(set_to_none=True)
+            x = torch.randn(2, 3, img_size, img_size, device=device)
+            out = soca(x)
+            loss = out.last_hidden_state[:, 0].pow(2).mean()
+            loss.backward()
+            grads = [p.grad.detach().float() for p in soca.tokenizer.gaze_head.parameters() if p.grad is not None]
+            norm = float(torch.sqrt(sum((g * g).sum() for g in grads)).item()) if grads else 0.0
+            soca.zero_grad(set_to_none=True)
+    finally:
+        for p, req in prev_req_grad:
+            p.requires_grad_(req)
+        soca.train(was_training)
     return norm
 
 
-@torch.no_grad()
 def evaluate_checkpoint(
     ckpt_path: Path,
     h5_path: Path,
@@ -163,9 +188,25 @@ def evaluate_checkpoint(
         keys = set(f.keys())
 
         pixels_list, group_list = [], []
-        target_cols = [c for c in ("xy", "agent_xy", "block_xy", "block_ori", "distractor0_xy") if c in keys]
-        targets = {c: [] for c in target_cols}
-        goal_pixels, goal_targets = [], {c: [] for c in target_cols}
+        target_cols = [
+            c
+            for c in ("xy", "agent_xy", "block_xy", "block_ori", "block_pos", "effector_pos", "distractor0_xy")
+            if c in keys
+        ]
+        extract_pusht_state = env == "pusht" and "state" in keys and ("agent_xy" not in keys or "block_xy" not in keys)
+        extract_cube_obs = env == "cube" and "observation" in keys and ("block_pos" not in keys or "effector_pos" not in keys)
+        all_target_names = list(target_cols)
+        if extract_pusht_state:
+            for extra in ("agent_xy", "block_xy"):
+                if extra not in all_target_names:
+                    all_target_names.append(extra)
+        if extract_cube_obs:
+            for extra in ("block_pos", "effector_pos", "block_ori"):
+                if extra not in all_target_names:
+                    all_target_names.append(extra)
+
+        targets = {c: [] for c in all_target_names}
+        goal_pixels, goal_targets = [], {c: [] for c in all_target_names}
 
         for ep in range(n_eps):
             off, length = int(ep_offset[ep]), int(ep_len[ep])
@@ -183,6 +224,25 @@ def evaluate_checkpoint(
                     arr = arr[:, None]
                 targets[c].append(arr)
                 goal_targets[c].append(arr[-1:])
+            if extract_pusht_state:
+                st = np.stack([f["state"][i] for i in idxs], axis=0)
+                if "agent_xy" not in target_cols:
+                    targets["agent_xy"].append(st[:, 0:2])
+                    goal_targets["agent_xy"].append(st[-1:, 0:2])
+                if "block_xy" not in target_cols:
+                    targets["block_xy"].append(st[:, 2:4])
+                    goal_targets["block_xy"].append(st[-1:, 2:4])
+            if extract_cube_obs:
+                obs = np.stack([f["observation"][i] for i in idxs], axis=0)
+                if "block_pos" not in target_cols:
+                    targets["block_pos"].append(obs[:, 19:22])
+                    goal_targets["block_pos"].append(obs[-1:, 19:22])
+                if "effector_pos" not in target_cols:
+                    targets["effector_pos"].append(obs[:, 12:15])
+                    goal_targets["effector_pos"].append(obs[-1:, 12:15])
+                if "block_ori" not in target_cols:
+                    targets["block_ori"].append(obs[:, 22:28])
+                    goal_targets["block_ori"].append(obs[-1:, 22:28])
             goal_pixels.append(ep_px[-1:])
 
     all_px = np.concatenate(pixels_list, axis=0)
@@ -191,15 +251,16 @@ def evaluate_checkpoint(
     goal_px = np.concatenate(goal_pixels, axis=0)
     goal_tgts = {c: np.concatenate(v, axis=0) for c, v in goal_targets.items()}
 
+    @torch.no_grad()
     def _encode_frames(px_np: np.ndarray):
         h_all, z_all, splits_all = [], [], []
         for s in range(0, len(px_np), batch_size):
             batch_px = _normalize_pixels(torch.from_numpy(px_np[s : s + batch_size]).to(device))
-            out = l1.encode({"pixels": batch_px.unsqueeze(1)}, key="pixels")
-            z_all.append(out["embed_0"].squeeze(1).cpu())
-            h_all.append(out.get("pre_proj_0", out["embed_0"]).squeeze(1).cpu())
-            if "split_indices_0" in out:
-                splits_all.append(out["split_indices_0"].squeeze(1).cpu())
+            out = _encode_pixel_batch(l1, batch_px)
+            z_all.append(out["embed"].cpu())
+            h_all.append(out["pre_proj"].cpu())
+            if out["split_indices"] is not None:
+                splits_all.append(out["split_indices"].cpu())
         h_cat = torch.cat(h_all, dim=0)
         z_cat = torch.cat(z_all, dim=0)
         sp_cat = torch.cat(splits_all, dim=0).numpy() if splits_all else None

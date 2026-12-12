@@ -43,6 +43,23 @@ class GradClipModule(spt.Module):
     def clip_gradients(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
         if not self._train_cfg.get("grad_clip_per_level", False):
             return super().clip_gradients(optimizer, gradient_clip_val, gradient_clip_algorithm)
+        if gradient_clip_val is None or float(gradient_clip_val) <= 0:
+            return
+        trainer = getattr(self, "_trainer", None)
+        if trainer is None:
+            try:
+                trainer = getattr(self, "trainer", None)
+            except RuntimeError:
+                trainer = None
+        scaler = getattr(trainer, "scaler", None)
+        if scaler is None:
+            scaler = getattr(getattr(trainer, "precision_plugin", None), "scaler", None)
+        if scaler is not None:
+            try:
+                scaler.unscale_(optimizer)
+            except RuntimeError as exc:
+                if "already been called" not in str(exc):
+                    raise
         # grad_clip_per_level: each param group (level{N}) gets its own norm budget.
         for group in optimizer.param_groups:
             params = [p for p in group["params"] if p.grad is not None]
@@ -191,6 +208,10 @@ def run(cfg):
     val_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
     val_cfg["shuffle"] = True
     val_cfg["drop_last"] = False
+    # Never keep validation DataLoader workers alive during training.
+    val_cfg["persistent_workers"] = False
+    if int(val_cfg.get("num_workers", 0)) == 0:
+        val_cfg.pop("prefetch_factor", None)
     val = DataLoader(val_dataset, **val_cfg)
 
     ##############################
@@ -308,8 +329,20 @@ def run(cfg):
     resume_callbacks = [ResumeCheckpoint(resume_file, resume_every)] if resume_every else []
     spt.set(requeue_checkpoint=not resume_every)  # lightning_resume/ already holds the full state
 
+    trainer_kwargs = OmegaConf.to_container(cfg.trainer, resolve=True)
+    # Default sync_batchnorm=True on multi-GPU DDP so BatchNorm1d projectors match single-GPU stats.
+    if trainer_kwargs.get("sync_batchnorm") is None:
+        n_devs = trainer_kwargs.get("devices", "auto")
+        multi_gpu = (
+            (isinstance(n_devs, int) and n_devs > 1)
+            or (isinstance(n_devs, list) and len(n_devs) > 1)
+            or (n_devs == "auto" and torch.cuda.device_count() > 1)
+        )
+        if multi_gpu:
+            trainer_kwargs["sync_batchnorm"] = True
+
     trainer = pl.Trainer(
-        **cfg.trainer,
+        **trainer_kwargs,
         callbacks=[
         *resume_callbacks,
         debug_cleanup_callback,

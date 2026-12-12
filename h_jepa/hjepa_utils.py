@@ -150,7 +150,8 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             output[f"{component}_loss{level_suffix}"] = component_loss
             level_loss = component_loss if level_loss is None else level_loss + component_loss
 
-        action_sigreg_coeff = float(level_cfg.get("action_sigreg_coeff", 0.0))
+        raw_action_sigreg = level_cfg.get("action_sigreg_coeff", 0.0)
+        action_sigreg_coeff = 0.0 if raw_action_sigreg is None else float(raw_action_sigreg)
         if action_sigreg_coeff > 0:
             action_sigreg_loss = getattr(self, _sigreg_module_name("action", level))(
                 act_emb[:, : emb.size(1) - 1].transpose(0, 1)
@@ -158,7 +159,8 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             output[_component_loss_key("sigreg", "action", level_suffix)] = action_sigreg_loss
             level_loss = level_loss + action_sigreg_coeff * action_sigreg_loss
 
-        idm_coeff = float(level_cfg.get("idm_coeff", 0.0))
+        raw_idm_coeff = level_cfg.get("idm_coeff", 0.0)
+        idm_coeff = 0.0 if raw_idm_coeff is None else float(raw_idm_coeff)
         if idm_coeff > 0:
             idm_loss = jepa.idm_loss_fn(emb, act_emb)
             output[f"idm_loss{level_suffix}"] = idm_loss
@@ -167,8 +169,13 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         if level_loss is None:
             continue
         output[f"loss{level_suffix}"] = level_loss
-        if level_loss.isnan():
-            raise ValueError(f"NaN loss encountered at level {level}!")
+        is_non_finite = int(not torch.isfinite(level_loss).item())
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            flag = torch.tensor(is_non_finite, device=level_loss.device, dtype=torch.int32)
+            torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+            is_non_finite = int(flag.item())
+        if is_non_finite:
+            raise ValueError(f"Non-finite loss encountered at level {level}!")
         total_loss = level_loss if total_loss is None else total_loss + level_loss
 
     output["loss"] = total_loss

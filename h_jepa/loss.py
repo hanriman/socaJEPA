@@ -1,6 +1,15 @@
+import contextlib
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def disable_autocast(device: torch.device):
+    """Disable AMP autocast portably across CUDA, CPU, and MPS."""
+    if device.type in ("cuda", "cpu"):
+        return torch.amp.autocast(device_type=device.type, enabled=False)
+    return contextlib.nullcontext()
 
 
 def init_module_weights(m, std=0.02):
@@ -11,7 +20,7 @@ def init_module_weights(m, std=0.02):
 
 
 class SIGReg(torch.nn.Module):
-    """Sketch Isotropic Gaussian Regularizer (ECF means averaged across DDP ranks)"""
+    """Sketch Isotropic Gaussian Regularizer (FP32, broadcast A, coalesced STE DDP all_reduce)."""
 
     def __init__(self, knots=17, num_proj=1024):
         super().__init__()
@@ -29,22 +38,36 @@ class SIGReg(torch.nn.Module):
         """
         proj: (T, B, D)
         """
-        A = torch.randn(proj.size(-1), self.num_proj, device=proj.device)
-        A = A.div_(A.norm(p=2, dim=0))
-        x_t = (proj @ A).unsqueeze(-1) * self.t
-        cos, sin = x_t.cos().mean(-3), x_t.sin().mean(-3)
-        n = proj.size(-2)
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            # untracked by autograd: each rank backprops its local ECF, DDP's grad average
-            # then yields the gradient of the global statistic
-            world_size = torch.distributed.get_world_size()
-            for ecf in (cos, sin):
-                torch.distributed.all_reduce(ecf)
-                ecf.data.div_(world_size)
-            n = n * world_size
-        err = (cos - self.phi).square() + sin.square()
-        statistic = (err @ self.weights) * n
-        return statistic.mean()
+        with disable_autocast(proj.device):
+            proj_f = proj.float()
+            A = torch.randn(
+                proj_f.size(-1),
+                self.num_proj,
+                device=proj_f.device,
+                dtype=torch.float32,
+            )
+            A = A.div_(A.norm(p=2, dim=0).clamp_min(1e-12))
+            is_dist = (
+                torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+            )
+            if is_dist:
+                torch.distributed.broadcast(A, src=0)
+            x_t = (proj_f @ A).unsqueeze(-1) * self.t.float()
+            cos, sin = x_t.cos().mean(-3), x_t.sin().mean(-3)
+            n = proj_f.size(-2)
+            if is_dist:
+                world_size = torch.distributed.get_world_size()
+                with torch.no_grad():
+                    stacked = torch.stack([cos.detach(), sin.detach()], dim=0)
+                    torch.distributed.all_reduce(stacked)
+                    stacked.div_(world_size)
+                cos = cos + (stacked[0] - cos.detach())
+                sin = sin + (stacked[1] - sin.detach())
+                n = n * world_size
+            err = (cos - self.phi.float()).square() + sin.square()
+            statistic = (err @ self.weights.float()) * n
+            return statistic.mean()
 
 
 class InverseDynamicsModel(nn.Module):
@@ -74,6 +97,6 @@ class InverseDynamicsLoss(nn.Module):
         """
         emb: (B, T, D), action: (B, T, A) or (B, T-1, A)
         """
-        pred = self.idm(emb[:, :-1].flatten(0, 1), emb[:, 1:].flatten(0, 1))  # [B*(T-1), A]
-        target = action[:, : emb.size(1) - 1].flatten(0, 1)  # [B*(T-1), A]
+        pred = self.idm(emb[:, :-1].flatten(0, 1), emb[:, 1:].flatten(0, 1))
+        target = action[:, : emb.size(1) - 1].flatten(0, 1)
         return F.mse_loss(pred, target.detach())

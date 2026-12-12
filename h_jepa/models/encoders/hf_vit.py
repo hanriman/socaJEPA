@@ -16,6 +16,7 @@ def create_hf_vit(
     patch_size: int = 16,
     image_size: int = 224,
     use_mask_token: bool = True,
+    gradient_checkpointing: bool = False,
     **kwargs,
 ) -> nn.Module:
     if size not in VIT_SIZE_CONFIGS:
@@ -35,6 +36,13 @@ def create_hf_vit(
         add_pooling_layer=False,
         use_mask_token=use_mask_token,
     )
+
+    if gradient_checkpointing:
+        ckpt_kwargs = {"use_reentrant": False}
+        if hasattr(model, "activation_checkpointing_enable"):
+            model.activation_checkpointing_enable(activation_checkpointing_kwargs=ckpt_kwargs)
+        elif hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=ckpt_kwargs)
 
     model.config.interpolate_pos_encoding = True
     return model

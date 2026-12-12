@@ -11,7 +11,7 @@ See [docs/spec.md](docs/spec.md) for the complete technical specification and [d
 - **Dual-resolution frame-aligned patchification:** `8×8 = 64` coarse cells (`2×` avg-pooled) + `16×16 = 256` fine patches via shared `Conv2d` (`P = H / 16`: `P = 14` on `224×224`, `P = 4` on `64×64` AntMaze).
 - **Tiny Separate Coarse Scout & 1-Frame Gaze Head:** Decoupled 2-block Transformer (`dim = 96`, 3 heads) + FP32 per-cell MLP $g_\phi \mapsto l_t \in \mathbb{R}^{64}$ (identical forward pass for live $o_t$ and static goal $o_{\text{goal}}$).
 - **QuadTree-B Append (`96` tokens) + H1/H2/H3 Gradient Highways:**
-  - **H1 (`CoarseAttentionIDM`, $\lambda_{\text{IDM}} = 0.1$):** Attention-pooled consecutive coarse scout maps $(F_t, F_{t+1}) \mapsto a_t$ aligned strictly to Level-1 consecutive crops under `sparse_level1_encode=True`.
+  - **H1 (`CoarseAttentionIDM`, $\lambda_{\text{IDM}} = 0.1$):** Attention-pooled consecutive coarse scout maps $(F_t, F_{t+1}) \mapsto a_t$ aligned strictly to Level-1 consecutive crops under `sparse_level1_encode=True`. Cells are scored on temporal change $[\Delta, |\Delta|]$ plus a learnable per-frame **relative-motion z-score prior**, which breaks the 64-way softmax dilution barrier from step 0.
   - **H2 (`Gaze KL`, $\lambda_{\text{gaze}} = 0.02$):** Distills $\text{sg}(w_t^{\text{IDM}})$ into single-frame $\hat{w}_t = \text{softmax}(l_t)$.
   - **H3 (`Fine-Minus-Coarse STE`):** Bit-exact native fine patches forward; world-model gradients flow into $g_\phi$ to discover stationary manipulable objects (T-block, cube, doorways).
 - **Arena-Centered Continuous SR-RoPE & `GeomPosMLP`:** Strictly FP32 continuous 2D SR-RoPE (`rope_scale = 8.0, rope_base = 100.0`) + zero-init FP32 geometry residual MLP inside a stateless 12-block ViT-Tiny with native PyTorch SDPA.
@@ -58,3 +58,11 @@ pytest h_jepa/tests/test_socajepa.py -v
   - `notebooks/colab/pusht_soca_l2.ipynb`
   - `notebooks/colab/cube_soca_l2.ipynb`
   - `notebooks/colab/antmaze_soca_l2.ipynb`
+
+### Notebook Runtime Notes
+
+- All global settings live in **Cell 1 (`User Configuration`)**; every cell prints start/end/elapsed times.
+- Each notebook builds an isolated **Python 3.11 `uv` venv** (Kaggle/Colab default to 3.12/3.13).
+- All subprocesses run through a streaming **`run_cmd()`** helper — never plain `subprocess.run`, which can deadlock on Jupyter's 64 KB stdout pipe.
+- Kaggle defaults: `NUM_WORKERS = 2` per GPU (4 vCPUs on `T4 x2`); DataLoaders use the `spawn` start method.
+- Inline visuals (efficiency bars, training dashboard, X-ray chart, split overlays) are rendered by `h_jepa/scripts/plot_notebook_summary.py` and saved to the outputs folder / zip.

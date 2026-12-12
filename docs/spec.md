@@ -63,7 +63,11 @@ Every input frame $o_t \in \mathbb{R}^{3 \times H \times W}$ with native patch s
 
 $$\mathcal{L}_{\text{total}} = \underbrace{\mathcal{L}_{\text{H-JEPA}}(Z) + \lambda_D \mathcal{D}_{\text{SIGReg}}(Z)}_{\text{Upstream L1 + L2 World Model}} + \underbrace{\lambda_{\text{IDM}} \mathcal{L}_{\text{IDM}} + \lambda_{\text{gaze}} \mathcal{L}_{\text{gaze}}}_{\text{H1 \& H2: Action-Grounded Gaze}}$$
 
-* **H1 — Coarse Attention-Pooled IDM (Train Only, Aligned to Level-1 Crop):** Under upstream `sparse_level1_encode=True`, `HJEPA` encodes a sparse union of frames needed by L1 and L2 (whose slots are not all adjacent in time). Scout maps $F_t$ and gaze logits $l_t$ are scattered back to the full clip timeline and sliced with Level 1's consecutive 4-frame crop (`crop_starts[1]`), ensuring H1 runs strictly on the 3 true consecutive transitions $(F_t, F_{t+1}) \mapsto a_t$: score each cell $s_{t,i} = \text{MLP}_{\text{score}}([F_{t,i}, F_{t+1,i}])$, compute $w_t^{\text{IDM}} = \text{softmax}(s_t) \in \Delta^{64}$, pool $u_t = \sum_{i=1}^{64} w_{t,i}^{\text{IDM}}[F_{t,i}, F_{t+1,i}]$, and minimize $\mathcal{L}_{\text{IDM}} = \Vert{}\text{MLP}_{\text{act}}(u_t) - a_t\Vert{}_2^2$. Static walls and uncontrollable distractors carry zero mutual information with $a_t$, pulling $w_t^{\text{IDM}}$ directly onto controllable agents.
+* **H1 — Coarse Attention-Pooled IDM (Train Only, Aligned to Level-1 Crop):** Under upstream `sparse_level1_encode=True`, `HJEPA` encodes a sparse union of frames needed by L1 and L2 (whose slots are not all adjacent in time). Scout maps $F_t$ and gaze logits $l_t$ are scattered back to the full clip timeline and sliced with Level 1's consecutive 4-frame crop (`crop_starts[1]`), ensuring H1 runs strictly on the 3 true consecutive transitions $(F_t, F_{t+1}) \mapsto a_t$. With temporal change $\Delta_{t,i} = F_{t+1,i} - F_{t,i}$ and per-cell motion magnitude $m_{t,i} = \text{rms}(\Delta_{t,i})$:
+
+$$s_{t,i} = \text{MLP}_{\text{score}}\big([\Delta_{t,i}, |\Delta_{t,i}|]\big) + \alpha \cdot \text{clip}\Big(\tfrac{m_{t,i} - \mu_t(m)}{\max(\sigma_t(m), 10^{-3})}, -4, 8\Big), \qquad w_t^{\text{IDM}} = \text{softmax}(s_t) \in \Delta^{64}$$
+
+  where $\mu_t, \sigma_t$ are taken over the 64 coarse cells of frame $t$, $\alpha$ is a learnable `motion_scale` (init `1.0`), and $\text{MLP}_{\text{score}}$ has **no leading LayerNorm** (so static cells with $\Delta \approx 0$ are never rescaled to unit variance). Pool $u_t = \sum_{i=1}^{64} w_{t,i}^{\text{IDM}}[F_{t,i}, \Delta_{t,i}]$ and minimize $\mathcal{L}_{\text{IDM}} = \Vert{}\text{MLP}_{\text{act}}(u_t) - a_t\Vert{}_2^2$. The relative-motion prior breaks the 64-way softmax dilution barrier from step 0 (a raw-feature or absolute-magnitude score leaves $w_t^{\text{IDM}}$ near-uniform, $H \approx \ln 64$, see EXPERIMENT_LOG 2026-12-12); $\mathcal{L}_{\text{IDM}}$ then sharpens it from *moving* cells onto *controllable* ones, since uncontrollable distractors carry zero mutual information with $a_t$.
 * **H2 — Single-Frame Gaze Distillation (Train Only):** $\mathcal{L}_{\text{gaze}} = D_{\text{KL}}(\text{sg}(w_t^{\text{IDM}}) \,\Vert{}\, \hat{w}_t)$ computed on those same consecutive Level-1 frames transfers the action-grounded spotlight into the 1-frame gaze head $g_\phi$ without corrupting IDM gradients, using a mild weight so H1 acts as a prior rather than drowning out H3.
 * **H3 — Fine-Minus-Coarse STE Bridge (Pure-SSL Multi-Region Discovery):** For each selected parent cell $i \in \mathcal{I}_t$ and child $c \in \{1..4\}$, feed ViT-Tiny:
 
@@ -79,6 +83,7 @@ Forward passes see pure native `P×P` patches ($\tilde{x}_{i,c} \equiv x_{i,c}^{
 | Projector / Predictor Norm | Upstream `BatchNorm1d(2048)` | Exact parity with official `H-JEPA 2` checkpoints |
 | Coarse IDM weight $\lambda_{\text{IDM}}$ | `0.1` | Drives H1 action-grounded localization |
 | Gaze KL weight $\lambda_{\text{gaze}}$ | `0.02` | Mild H2 distillation prior into 1-frame head $g_\phi$ |
+| H1 relative-motion prior scale $\alpha$ (`motion_scale`) | `1.0` init, learnable | Breaks 64-way softmax dilution; z-score clipped to `[-4, 8]` |
 | Exploration split count $m_{\text{rand}}$ | `2` of `m = 8` (train only; `0` at eval) | Stationary-object probing & goal-frame shift robustness |
 
 ---
@@ -148,6 +153,10 @@ Advance to Stage 1/Colab only after all five gates pass on FourRoom `L2`:
 
 * **Precision:** `FP16 + GradScaler` (`16-mixed`) with DDP lockstep non-finite `all_reduce(MAX)` on Kaggle `T4 x2` (`sm_75`), native `bf16-mixed` on Colab `L4` (`sm_89`, matching upstream H-JEPA precision and fitting native `batch_size = 128` on 1 GPU); disable autocast (strict **FP32**) inside `Coarse IDM` softmax, `g_phi` logits/KL/Top-$m$, and `geom_pos_mlp`/SR-RoPE. *(Standalone evals, probing, and OOD `d0..d5` sweeps can run on cheaper Colab `T4` / Kaggle `T4 x2`.)*
 * **Kaggle `T4 x2` DDP & BatchNorm Recipe:** Maintain exact `GLOBAL_BATCH_SIZE = 128` (`64/GPU` × 2) with mandatory `SYNC_BATCHNORM = True`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, and `RESUME_EVERY_N_STEPS = 2000` for seamless 12h commit resumes.
+* **Runtime Robustness (learned from Kaggle smoke tests):**
+  * **DataLoader workers:** `multiprocessing_context="spawn"` whenever `num_workers > 0` (never `fork` after CUDA init → avoids `c10::TensorImpl` `SIGABRT` in val workers); column normalizers are top-level picklable `StandardizeTensor` objects; `NUM_WORKERS = 2` per GPU on Kaggle (`2 × 2` = 4 vCPUs), `4–6` on Colab `L4`; val workers capped at `2`.
+  * **Notebook subprocesses:** every training/eval/probe call goes through a streaming `run_cmd()` (`Popen` + `stdout=PIPE, stderr=STDOUT`, drained line-by-line) — plain `subprocess.run` inheriting Jupyter's `fd 1` deadlocks once the 64 KB pipe fills (`0% CPU / 0% GPU` hang).
+  * **Planning eval:** run once as a standalone single-GPU `eval.py` after DDP training (in-trainer `planning_eval` / `final_probing_decoding_eval` disabled) to avoid NCCL barrier timeouts and duplicate 50-task evals.
 
 #### Run Budget by Environment × Arm / Ablation (**19 Total Runs**)
 

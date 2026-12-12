@@ -2,12 +2,26 @@ from pathlib import Path
 
 import numpy as np
 from omegaconf import OmegaConf
-import stable_worldmodel as swm
 import torch
 
 
 NORMALIZER_ARTIFACT_FILENAME = "normalizer.pt"
 IMAGENET_STATS = dict(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+
+
+class StandardizeTensor:
+    """Top-level picklable z-score normalizer (safe for ``spawn`` DataLoader workers)."""
+
+    def __init__(self, mean: torch.Tensor, std: torch.Tensor, fill_nan: bool = True):
+        self.mean = mean.detach().cpu().float()
+        self.std = std.detach().cpu().float()
+        self.fill_nan = bool(fill_nan)
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        x = (x - self.mean) / self.std
+        if self.fill_nan:
+            x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+        return x.float()
 
 
 class ColumnTransform:
@@ -43,6 +57,8 @@ def build_hdf5_dataset(dataset_cfg, cache_dir=None):
         from droid_data import DROIDDataset
 
         return DROIDDataset(**cfg)
+    import stable_worldmodel as swm
+
     subset_seed = int(cfg.pop("subset_seed", 0))
     total_transitions = cfg.pop("total_transitions", None)
     dataset = swm.data.HDF5Dataset(**cfg, cache_dir=cache_dir)
@@ -113,13 +129,7 @@ def get_column_normalizer(dataset, source: str, target: str):
         mean = data.mean(0, keepdim=True).clone()
         std = data.std(0, keepdim=True).clone()
 
-    def norm_fn(x):
-        x = (x - mean) / std
-        return torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0).float()
-
-    normalizer = ColumnTransform(norm_fn, source=source, target=target)
-
-    return normalizer
+    return ColumnTransform(StandardizeTensor(mean, std, fill_nan=True), source=source, target=target)
 
 
 def get_column_normalizer_from_artifact(
@@ -142,13 +152,7 @@ def get_column_normalizer_from_artifact(
     mean = torch.from_numpy(np.asarray(col_stats["mean"])).float()
     std = torch.from_numpy(np.asarray(col_stats["std"])).float()
 
-    def norm_fn(x):
-        x = (x - mean) / std
-        if fill_nan:
-            x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
-        return x.float()
-
-    return ColumnTransform(norm_fn, source=source, target=target)
+    return ColumnTransform(StandardizeTensor(mean, std, fill_nan=fill_nan), source=source, target=target)
 
 
 def normalizer_columns_from_dataset_cfg(dataset_cfg) -> list[str]:

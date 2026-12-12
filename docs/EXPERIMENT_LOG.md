@@ -4,6 +4,19 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-12 — Fix `val_dataloader` Fork-After-CUDA `SIGABRT` (`c10::TensorImpl::~TensorImpl()`)
+
+### Root Cause
+- At the end of Epoch 0 (`global_step=713`), `val_loop.run()` spawned workers for `val_dataloader` (`persistent_workers=False`) using Linux's default `fork()` multiprocessing context **after** CUDA was initialized in the parent DDP process.
+- The forked child inherited uncollected CUDA `TensorImpl` objects from the parent's Python heap; when cyclic GC ran inside the child (`PyType_GenericAlloc → c10::TensorImpl::~TensorImpl()`), releasing a CUDA tensor in a `fork()`ed child raised `c10::Error: CUDA error: initialization error` and aborted the worker (`SIGABRT`).
+
+### Fix
+1. **Picklable column normalizers ([h_jepa/data.py](../h_jepa/data.py)):** Replaced unpicklable local `norm_fn` closures in `get_column_normalizer` and `get_column_normalizer_from_artifact` with a top-level picklable `StandardizeTensor` callable class, and made `import stable_worldmodel` lazy inside `build_hdf5_dataset`.
+2. **`spawn` DataLoader context ([h_jepa/main_hjepa.py](../h_jepa/main_hjepa.py), [h_jepa/final_probing_decoding_eval.py](../h_jepa/final_probing_decoding_eval.py)):** Set `multiprocessing_context="spawn"` whenever `num_workers > 0` for both `train` and `val` loaders (and capped `val` workers to `min(num_workers, 2)` for fast per-epoch startup). This guarantees workers start with a clean Python interpreter (zero inherited CUDA context, zero inherited CUDA tensors, and eliminates the `lance is not fork-safe` warning).
+3. **Verification:** Added `test_spawn_dataloader_pickles_column_normalizers` in [h_jepa/tests/test_socajepa.py](../h_jepa/tests/test_socajepa.py) exercising real 2-worker `multiprocessing_context="spawn"` `DataLoader` execution (`33` total unit tests).
+
+---
+
 ## 2026-12-12 — Patched H1 `CoarseAttentionIDM` Static-Wall Shortcut & Preserved `spt` `metrics.csv`
 
 ### Fixes Implemented

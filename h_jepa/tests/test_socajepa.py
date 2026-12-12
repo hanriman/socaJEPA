@@ -511,6 +511,48 @@ def test_coarse_idm_breaks_static_wall_symmetry():
         assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on {name}"
 
 
+class _TinyTransformedDataset(torch.utils.data.Dataset):
+    def __init__(self, transform):
+        self.transform = transform
+
+    def __len__(self):
+        return 8
+
+    def __getitem__(self, idx):
+        sample = {"action": torch.tensor([float(idx), float(idx) * 2.0])}
+        return self.transform(sample)
+
+
+def test_spawn_dataloader_pickles_column_normalizers():
+    """Column normalizers must pickle cleanly for multiprocessing_context='spawn' DataLoader."""
+    import pickle
+    from torch.utils.data import DataLoader
+    from data import Compose, get_column_normalizer, get_column_normalizer_from_artifact
+
+    class _DummyDS:
+        def get_col_stats(self, col):
+            return [1.0, 2.0], [2.0, 4.0]
+
+    t1 = get_column_normalizer(_DummyDS(), "action", "action")
+    t2 = get_column_normalizer_from_artifact(
+        {"stats": {"action": {"mean": [0.0, 0.0], "std": [1.0, 1.0]}}},
+        "action",
+        "action",
+        fill_nan=True,
+    )
+    comp = Compose(t1, t2)
+    restored = pickle.loads(pickle.dumps(comp))
+    out = restored({"action": torch.tensor([3.0, 6.0])})
+    assert torch.allclose(out["action"], torch.tensor([1.0, 1.0]))
+
+    ds = _TinyTransformedDataset(comp)
+    loader = DataLoader(ds, batch_size=4, num_workers=2, multiprocessing_context="spawn")
+    batches = list(loader)
+    assert len(batches) == 2
+    assert batches[0]["action"].shape == (4, 2)
+
+
+
 
 
 

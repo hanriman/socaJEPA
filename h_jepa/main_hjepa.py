@@ -201,9 +201,18 @@ def run(cfg):
     val_dataset.transform = transform
 
     rnd_gen = torch.Generator().manual_seed(cfg.seed)
+    train_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
+    if int(train_cfg.get("num_workers", 0)) > 0:
+        # Use spawn (never fork) so DataLoader workers never inherit a live CUDA
+        # context or uncollected CUDA TensorImpls (which trigger SIGABRT in GC).
+        train_cfg.setdefault("multiprocessing_context", "spawn")
+    else:
+        train_cfg.pop("persistent_workers", None)
+        train_cfg.pop("prefetch_factor", None)
+        train_cfg.pop("multiprocessing_context", None)
     train = DataLoader(
         train_dataset,
-        **cfg.loader,
+        **train_cfg,
         generator=rnd_gen,
     )
     val_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
@@ -211,8 +220,13 @@ def run(cfg):
     val_cfg["drop_last"] = False
     # Never keep validation DataLoader workers alive during training.
     val_cfg["persistent_workers"] = False
-    if int(val_cfg.get("num_workers", 0)) == 0:
+    val_workers = min(int(val_cfg.get("num_workers", 0)), 2)
+    val_cfg["num_workers"] = val_workers
+    if val_workers > 0:
+        val_cfg["multiprocessing_context"] = "spawn"
+    else:
         val_cfg.pop("prefetch_factor", None)
+        val_cfg.pop("multiprocessing_context", None)
     val = DataLoader(val_dataset, **val_cfg)
 
     ##############################

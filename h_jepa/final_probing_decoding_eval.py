@@ -127,6 +127,9 @@ def _loader_cfg(cfg, *, train: bool) -> dict:
     if base.get("num_workers", 0) <= 0:
         base.pop("persistent_workers", None)
         base.pop("prefetch_factor", None)
+        base.pop("multiprocessing_context", None)
+    else:
+        base.setdefault("multiprocessing_context", "spawn")
     return base
 
 

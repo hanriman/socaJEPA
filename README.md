@@ -48,10 +48,12 @@ pytest h_jepa/tests/test_socajepa.py -v
 
 ## Notebooks
 
-- **Kaggle `T4 x2` (FourRoom `L2`, 7 runs):**
+- **Kaggle `T4 x2` (FourRoom `L2`, 7 runs — auto-zips outputs at session end):**
   - `notebooks/kaggle/fourroom_stage0_gate.ipynb`
   - `notebooks/kaggle/fourroom_soca_train.ipynb`
   - `notebooks/kaggle/fourroom_soca_ood_eval.ipynb`
+  - `notebooks/kaggle/test/pusht_10k_smoke_test.ipynb` *(fast Push-T 10k pilot via `Hanifanrn/pusht-10k`)*
+  - `notebooks/kaggle/test/fourroom_mini_smoke_test.ipynb` *(fast 100k-transition FourRoom mini smoke test)*
 - **Colab `L4` (Push-T, Cube, AntMaze `L2`, 12 runs):**
   - `notebooks/colab/pusht_soca_l2.ipynb`
   - `notebooks/colab/cube_soca_l2.ipynb`

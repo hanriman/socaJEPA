@@ -1,0 +1,58 @@
+# socaJEPA
+
+**Self-Supervised Object-Centric Active JEPA** — replaces H-JEPA's uniform $16 \times 16$ (`256`-token) Level-1 ViT-Tiny stem with an action-grounded, stateless 2-level **QuadTree-B tokenizer** at a strictly fixed **`96`-token** budget (`64` coarse + `32` fine; `2.67×` shorter sequence, `2.76×` fewer Level-1 encoder GFLOPs) with zero custom sparse CUDA kernels, pretrained teachers, or external detectors.
+
+Built directly on upstream [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) (`H-JEPA L2`) for exact 1-to-1 comparison against official pretrained `H-JEPA 2` (`Uniform-256`) checkpoints (`jepa-world-models/h-jepa`, seeds `42, 43, 44`).
+
+See [docs/spec.md](docs/spec.md) for the complete technical specification and [docs/EXPERIMENT_LOG.md](docs/EXPERIMENT_LOG.md) for the 19-run tracker.
+
+## Architecture Highlights
+
+- **Dual-resolution frame-aligned patchification:** `8×8 = 64` coarse cells (`2×` avg-pooled) + `16×16 = 256` fine patches via shared `Conv2d` (`P = H / 16`: `P = 14` on `224×224`, `P = 4` on `64×64` AntMaze).
+- **Tiny Separate Coarse Scout & 1-Frame Gaze Head:** Decoupled 2-block Transformer (`dim = 96`, 3 heads) + FP32 per-cell MLP $g_\phi \mapsto l_t \in \mathbb{R}^{64}$ (identical forward pass for live $o_t$ and static goal $o_{\text{goal}}$).
+- **QuadTree-B Append (`96` tokens) + H1/H2/H3 Gradient Highways:**
+  - **H1 (`CoarseAttentionIDM`, $\lambda_{\text{IDM}} = 0.1$):** Attention-pooled consecutive coarse scout maps $(F_t, F_{t+1}) \mapsto a_t$ aligned strictly to Level-1 consecutive crops under `sparse_level1_encode=True`.
+  - **H2 (`Gaze KL`, $\lambda_{\text{gaze}} = 0.02$):** Distills $\text{sg}(w_t^{\text{IDM}})$ into single-frame $\hat{w}_t = \text{softmax}(l_t)$.
+  - **H3 (`Fine-Minus-Coarse STE`):** Bit-exact native fine patches forward; world-model gradients flow into $g_\phi$ to discover stationary manipulable objects (T-block, cube, doorways).
+- **Arena-Centered Continuous SR-RoPE & `GeomPosMLP`:** Strictly FP32 continuous 2D SR-RoPE (`rope_scale = 8.0, rope_base = 100.0`) + zero-init FP32 geometry residual MLP inside a stateless 12-block ViT-Tiny with native PyTorch SDPA.
+
+## Quickstart
+
+```bash
+# Install
+pip install -e ".[train,env]"
+export HJEPA_HOME=/path/to/hjepa_data
+
+# Download datasets, official 50-task eval trajectories, and official H-JEPA 2 Uniform-256 checkpoints
+ENVS="fourroom" bash scripts/download_datasets.sh
+ENVS="fourroom" bash scripts/download_eval_trajs.sh
+ENVS="fourroom" SEEDS="42 43 44" bash scripts/download_pretrained_ckpt.sh
+
+# Profile Uniform-256 vs. socaJEPA-96 VRAM, ms/step, and Level-1 GFLOPs
+python h_jepa/scripts/bench_vram_speed.py \
+  --configs fourroom_hjepa_l2 fourroom_hjepa_l2_soca96 fourroom_hjepa_l2_uniform64 \
+  --batch-size 64 --amp fp16
+
+# Train socaJEPA-96 on FourRoom L2 (Seed 42)
+cd h_jepa
+python main_hjepa.py --config-name fourroom_hjepa_l2_soca96 seed=42
+
+# Offline probing, SADL health diagnostics, Gaze Recall, and split visualization
+cd ..
+python h_jepa/scripts/probe_latents.py --ckpt <ckpt> --h5 <val.h5> --env fourroom
+python h_jepa/scripts/viz_socajepa.py --ckpt <ckpt> --h5 <val.h5> --out outputs/splits.png
+
+# Run unit tests
+pytest h_jepa/tests/test_socajepa.py -v
+```
+
+## Notebooks
+
+- **Kaggle `T4 x2` (FourRoom `L2`, 7 runs):**
+  - `notebooks/kaggle/fourroom_stage0_gate.ipynb`
+  - `notebooks/kaggle/fourroom_soca_train.ipynb`
+  - `notebooks/kaggle/fourroom_soca_ood_eval.ipynb`
+- **Colab `L4` (Push-T, Cube, AntMaze `L2`, 12 runs):**
+  - `notebooks/colab/pusht_soca_l2.ipynb`
+  - `notebooks/colab/cube_soca_l2.ipynb`
+  - `notebooks/colab/antmaze_soca_l2.ipynb`

@@ -13,7 +13,8 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 ### Fix
 1. **Picklable column normalizers ([h_jepa/data.py](../h_jepa/data.py)):** Replaced unpicklable local `norm_fn` closures in `get_column_normalizer` and `get_column_normalizer_from_artifact` with a top-level picklable `StandardizeTensor` callable class, and made `import stable_worldmodel` lazy inside `build_hdf5_dataset`.
 2. **`spawn` DataLoader context ([h_jepa/main_hjepa.py](../h_jepa/main_hjepa.py), [h_jepa/final_probing_decoding_eval.py](../h_jepa/final_probing_decoding_eval.py)):** Set `multiprocessing_context="spawn"` whenever `num_workers > 0` for both `train` and `val` loaders (and capped `val` workers to `min(num_workers, 2)` for fast per-epoch startup). This guarantees workers start with a clean Python interpreter (zero inherited CUDA context, zero inherited CUDA tensors, and eliminates the `lance is not fork-safe` warning).
-3. **Verification:** Added `test_spawn_dataloader_pickles_column_normalizers` in [h_jepa/tests/test_socajepa.py](../h_jepa/tests/test_socajepa.py) exercising real 2-worker `multiprocessing_context="spawn"` `DataLoader` execution (`33` total unit tests).
+3. **Kaggle worker default:** Lowered default `NUM_WORKERS` from `4` to `2` per GPU across all 4 Kaggle training/smoke notebooks (`2 × 2 = 4` workers matching Kaggle's 4 vCPUs on `T4 x2`, halving RAM and `spawn` startup overhead).
+4. **Verification:** Added `test_spawn_dataloader_pickles_column_normalizers` in [h_jepa/tests/test_socajepa.py](../h_jepa/tests/test_socajepa.py) exercising real 2-worker `multiprocessing_context="spawn"` `DataLoader` execution (`33` total unit tests).
 
 ---
 

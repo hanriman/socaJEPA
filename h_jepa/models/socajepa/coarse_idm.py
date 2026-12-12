@@ -1,0 +1,120 @@
+"""Train-only H1 Coarse Attention-Pooled IDM and H2 Single-Frame Gaze KL Distillation.
+
+Implements Section 3 (H1 & H2) of docs/spec.md strictly in float32 (AMP autocast disabled):
+- H1: Scores each coarse cell on consecutive scout maps (F_t, F_{t+1}), pools with
+  w_t^IDM = softmax(s_t), and regresses Level-1 action a_t via MSE.
+- H2: Distills sg(w_t^IDM) into the single-frame gaze distribution w_hat_t = softmax(l_t)
+  via KL divergence D_KL(sg(w_t^IDM) || w_hat_t).
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from loss import disable_autocast, init_module_weights
+
+
+class CoarseAttentionIDM(nn.Module):
+    """Coarse cell-level attention-pooled Inverse Dynamics Model + Gaze KL bridge."""
+
+    def __init__(
+        self,
+        scout_dim: int = 96,
+        action_dim: int = 10,
+        score_hidden_dim: int = 128,
+        act_hidden_dim: int = 192,
+    ):
+        super().__init__()
+        pair_dim = int(scout_dim) * 2
+        self.scout_dim = int(scout_dim)
+        self.action_dim = int(action_dim)
+
+        self.score_mlp = nn.Sequential(
+            nn.LayerNorm(pair_dim),
+            nn.Linear(pair_dim, score_hidden_dim),
+            nn.GELU(),
+            nn.Linear(score_hidden_dim, 1),
+        )
+        self.act_mlp = nn.Sequential(
+            nn.LayerNorm(pair_dim),
+            nn.Linear(pair_dim, act_hidden_dim),
+            nn.GELU(),
+            nn.Linear(act_hidden_dim, act_hidden_dim),
+            nn.GELU(),
+            nn.Linear(act_hidden_dim, self.action_dim),
+        )
+        self.apply(init_module_weights)
+
+    def forward(
+        self,
+        scout_feats: Tensor,
+        gaze_logits: Tensor,
+        actions: Tensor,
+    ) -> dict[str, Tensor]:
+        """Compute H1 IDM MSE loss and H2 single-frame gaze KL loss.
+
+        Args:
+            scout_feats: ``(B, T, 64, scout_dim)`` consecutive Level-1 coarse scout maps.
+            gaze_logits: ``(B, T, 64)`` single-frame gaze head logits aligned with ``scout_feats``.
+            actions: ``(B, T, action_dim)`` or ``(B, T-1, action_dim)`` Level-1 actions.
+
+        Returns:
+            Dict with ``idm_loss``, ``gaze_kl_loss``, ``w_idm``, and entropy diagnostics.
+        """
+        if scout_feats.ndim != 4:
+            raise ValueError(
+                f"Expected scout_feats of shape (B, T, C, D), got {tuple(scout_feats.shape)}"
+            )
+        if gaze_logits.ndim != 3:
+            raise ValueError(
+                f"Expected gaze_logits of shape (B, T, C), got {tuple(gaze_logits.shape)}"
+            )
+        B, T, C, D = scout_feats.shape
+        if T < 2:
+            raise ValueError(f"CoarseAttentionIDM requires at least 2 consecutive frames, got T={T}")
+
+        with disable_autocast(scout_feats.device):
+            f_t = scout_feats[:, :-1].float()  # (B, T-1, C, D)
+            f_tp1 = scout_feats[:, 1:].float()  # (B, T-1, C, D)
+            pair = torch.cat([f_t, f_tp1], dim=-1)  # (B, T-1, C, 2D)
+
+            # H1: attention-pooled coarse IDM
+            scores = self.score_mlp(pair).squeeze(-1)  # (B, T-1, C)
+            w_idm = torch.softmax(scores, dim=-1)  # (B, T-1, C)
+            pooled = (w_idm.unsqueeze(-1) * pair).sum(dim=-2)  # (B, T-1, 2D)
+            pred_act = self.act_mlp(pooled)  # (B, T-1, A)
+
+            target_act = actions[:, : T - 1].float().detach()
+            if target_act.shape != pred_act.shape:
+                raise ValueError(
+                    f"Action target shape {tuple(target_act.shape)} does not match "
+                    f"predicted action shape {tuple(pred_act.shape)}"
+                )
+            idm_loss = F.mse_loss(pred_act, target_act)
+
+            # H2: D_KL(sg(w_t^IDM) || softmax(l_t))
+            log_w_hat = F.log_softmax(gaze_logits[:, :-1].float(), dim=-1)  # (B, T-1, C)
+            w_idm_sg = w_idm.detach()
+            gaze_kl_loss = F.kl_div(
+                log_w_hat.reshape(-1, C),
+                w_idm_sg.reshape(-1, C),
+                reduction="batchmean",
+            )
+
+            with torch.no_grad():
+                eps = 1e-8
+                idm_entropy = -(w_idm_sg * (w_idm_sg.clamp_min(eps)).log()).sum(dim=-1).mean()
+                w_hat = log_w_hat.exp()
+                gaze_entropy = -(w_hat * log_w_hat).sum(dim=-1).mean()
+                idm_max_weight = w_idm_sg.max(dim=-1).values.mean()
+
+        return {
+            "idm_loss": idm_loss,
+            "gaze_kl_loss": gaze_kl_loss,
+            "w_idm": w_idm_sg,
+            "idm_entropy": idm_entropy,
+            "gaze_entropy": gaze_entropy,
+            "idm_max_weight": idm_max_weight,
+        }

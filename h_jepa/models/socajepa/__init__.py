@@ -1,5 +1,6 @@
 """socaJEPA: Self-Supervised Object-Centric Active JEPA Level-1 modules."""
 
+from .coarse_idm import CoarseAttentionIDM
 from .rope import (
     GeomPosMLP,
     RoPE,
@@ -12,6 +13,7 @@ from .tokenizer import GazeHead, QuadTreeTokenizer, TinyCoarseScout, TokenizerOu
 from .vit import SOCA_VIT_CONFIGS, SocaAttention, SocaBlock, SocaEncoderOutput, SocaViT
 
 __all__ = [
+    "CoarseAttentionIDM",
     "GazeHead",
     "GeomPosMLP",
     "QuadTreeTokenizer",

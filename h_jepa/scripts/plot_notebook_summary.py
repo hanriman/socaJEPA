@@ -48,11 +48,11 @@ def _to_float(val: Any) -> float | None:
 
 
 def _read_lightning_metrics_csv(run_dir: Path) -> dict[str, tuple[list[float], list[float]]]:
-    """Read the latest Lightning CSVLogger metrics.csv into ``col -> (steps, values)``."""
-    candidates = sorted(
-        run_dir.glob("lightning_logs/version_*/metrics.csv"),
-        key=lambda p: p.stat().st_mtime,
+    """Read the latest Lightning/spt metrics.csv into ``col -> (steps, values)``."""
+    candidates = list(run_dir.glob("lightning_logs/version_*/metrics.csv")) + list(
+        run_dir.glob("spt/runs/**/metrics.csv")
     )
+    candidates = sorted(candidates, key=lambda p: p.stat().st_mtime)
     if not candidates:
         return {}
     csv_path = candidates[-1]
@@ -170,26 +170,34 @@ def plot_train_dashboard(run_dir: Path, out_path: Path) -> Path | None:
     plt = _load_matplotlib()
     fig, axes = plt.subplots(2, 2, figsize=(12.5, 7.6), dpi=150)
 
+    def _find_series(*keys: str):
+        for k in keys:
+            if k in series:
+                return series[k]
+        return None
+
     def _plot_keys(ax, specs):
         plotted = False
-        for key, label, color in specs:
-            if key in series:
-                xs, ys = series[key]
+        for key_spec, label, color in specs:
+            keys = (key_spec,) if isinstance(key_spec, str) else key_spec
+            found = _find_series(*keys)
+            if found is not None:
+                xs, ys = found
                 ax.plot(xs, ys, label=label, color=color, linewidth=1.4, alpha=0.9)
                 plotted = True
         if plotted:
             ax.legend(frameon=False, fontsize=8, loc="best")
         return plotted
 
-    # (0, 0) Losses
+    # (0, 0) Losses (spt logs stage="fit", Lightning standalone tests may log "train")
     ax = axes[0, 0]
     ok = _plot_keys(
         ax,
         [
-            ("train/loss", "total loss", "#111827"),
-            ("train/loss_level1", "L1 loss", "#2563eb"),
-            ("train/loss_level2", "L2 loss", "#dc2626"),
-            ("train/pred_loss_level1", "L1 pred", "#60a5fa"),
+            (("fit/loss", "train/loss"), "total loss", "#111827"),
+            (("fit/loss_level1", "train/loss_level1"), "L1 loss", "#2563eb"),
+            (("fit/loss_level2", "train/loss_level2"), "L2 loss", "#dc2626"),
+            (("fit/pred_loss_level1", "train/pred_loss_level1"), "L1 pred", "#60a5fa"),
         ],
     )
     ax.set_title("World Model Training Losses")
@@ -203,16 +211,17 @@ def plot_train_dashboard(run_dir: Path, out_path: Path) -> Path | None:
     ok_g = _plot_keys(
         ax,
         [
-            ("train/coarse_idm_loss_level1", "H1 IDM loss", "#7c3aed"),
-            ("train/gaze_kl_loss_level1", "H2 Gaze KL", "#db2777"),
-            ("train/gaze_entropy_level1", "Gaze H(q)", "#059669"),
-            ("train/idm_entropy_level1", "IDM H(w)", "#d97706"),
+            (("fit/coarse_idm_loss_level1", "train/coarse_idm_loss_level1"), "H1 IDM loss", "#7c3aed"),
+            (("fit/gaze_kl_loss_level1", "train/gaze_kl_loss_level1"), "H2 Gaze KL", "#db2777"),
+            (("fit/gaze_entropy_level1", "train/gaze_entropy_level1"), "Gaze H(q)", "#059669"),
+            (("fit/idm_entropy_level1", "train/idm_entropy_level1"), "IDM H(w)", "#d97706"),
         ],
     )
-    if "train/soca/gaze_head_grad_norm" in series:
+    gaze_grad = _find_series("train/soca/gaze_head_grad_norm", "fit/soca/gaze_head_grad_norm")
+    if gaze_grad is not None:
         ax2 = ax.twinx()
         ax2.spines["top"].set_visible(False)
-        xs, ys = series["train/soca/gaze_head_grad_norm"]
+        xs, ys = gaze_grad
         ax2.plot(xs, ys, label="||grad gaze_head||", color="#0ea5e9", linestyle=":", linewidth=1.2)
         ax2.set_ylabel("||grad||", color="#0ea5e9")
         ax2.tick_params(axis="y", labelcolor="#0ea5e9")
@@ -227,14 +236,15 @@ def plot_train_dashboard(run_dir: Path, out_path: Path) -> Path | None:
     ok_h = _plot_keys(
         ax,
         [
-            ("train/health/erank_h", "erank(H) pre-proj", "#2563eb"),
-            ("train/health/erank_z", "erank(Z) post-proj", "#059669"),
+            (("fit/health/erank_h", "train/health/erank_h"), "erank(H) pre-proj", "#2563eb"),
+            (("fit/health/erank_z", "train/health/erank_z"), "erank(Z) post-proj", "#059669"),
         ],
     )
-    if "train/health/f_h" in series:
+    fh_series = _find_series("fit/health/f_h", "train/health/f_h")
+    if fh_series is not None:
         ax2 = ax.twinx()
         ax2.spines["top"].set_visible(False)
-        xs, ys = series["train/health/f_h"]
+        xs, ys = fh_series
         ax2.plot(xs, ys, label="f_H", color="#dc2626", linestyle="--", linewidth=1.3)
         ax2.axhline(0.5, color="#dc2626", linestyle=":", alpha=0.5, linewidth=1.0)
         ax2.set_ylim(0.0, 1.05)

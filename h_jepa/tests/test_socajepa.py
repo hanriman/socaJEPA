@@ -477,5 +477,40 @@ def test_plot_notebook_summary_renders_all_dashboards(tmp_path):
     assert out_ood is not None and out_ood.stat().st_size > 1000
 
 
+def test_coarse_idm_breaks_static_wall_symmetry():
+    """H1 temporal-change IDM must prefer a moving cell over high-contrast static walls at step 0."""
+    torch.manual_seed(0)
+    idm = CoarseAttentionIDM(scout_dim=32, action_dim=4, score_hidden_dim=64, act_hidden_dim=64)
+    B, T, C, D = 4, 3, 64, 32
+
+    # High-contrast static wall cells (norm ~10) vs quiet background, identical across t and t+1.
+    f = torch.zeros(B, T, C, D)
+    wall_cells = [3, 11, 19, 27, 35, 43, 51, 59]
+    f[:, :, wall_cells, :] = 10.0
+
+    # Moving agent cell changes between t and t+1.
+    agent_cell = 10
+    f[:, 0, agent_cell, :] = 0.0
+    f[:, 1, agent_cell, :] = 2.0
+    f[:, 2, agent_cell, :] = -2.0
+
+    gaze_logits = torch.zeros(B, T, C, requires_grad=True)
+    actions = torch.randn(B, T, 4)
+    out = idm(f, gaze_logits, actions)
+
+    # Moving agent cell must strictly beat every static wall cell from initialization.
+    w_mean = out["w_idm"].mean(dim=(0, 1))  # (64,)
+    assert float(w_mean[agent_cell]) > float(w_mean[wall_cells].max()) * 2.0
+
+    # Verify all trainable IDM params (including motion_scale) and gaze_logits get finite grads.
+    total = out["idm_loss"] + 0.2 * out["gaze_kl_loss"]
+    total.backward()
+    assert idm.motion_scale.grad is not None and torch.isfinite(idm.motion_scale.grad)
+    assert gaze_logits.grad is not None and float(gaze_logits.grad.abs().max()) > 0.0
+    for name, p in idm.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on {name}"
+
+
+
 
 

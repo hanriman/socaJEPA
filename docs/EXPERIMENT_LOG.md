@@ -4,6 +4,22 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-12 — Patched H1 `CoarseAttentionIDM` Static-Wall Shortcut & Preserved `spt` `metrics.csv`
+
+### Fixes Implemented
+1. **Temporal-change H1 `CoarseAttentionIDM` ([coarse_idm.py](../h_jepa/models/socajepa/coarse_idm.py)):**
+   - Replaced raw `[F_t, F_{t+1}]` scoring (which let `score_mlp` lock onto high-contrast static black walls/closed doors in FourRoom) with explicit temporal-change scoring on `[delta, |delta|]` (`delta = F_{t+1} - F_t`) **without** a leading `LayerNorm` (so static `delta ≈ 0` cells are never normalized up to unit variance!), plus a learnable residual motion prior `motion_scale * log1p(rms(delta))` (`init_motion_scale = 2.0`) and mild zero-mean init (`std=0.01`) on `score_mlp[-1]`.
+   - Pools `[F_t, delta]` with `w_t^IDM = softmax(scores)` into `act_mlp` so uncontrollable moving distractors are down-weighted while ego-controllable entities are amplified; remains fully general on moving-camera Visual AntMaze (`motion_scale` is learnable).
+2. **`spt` `metrics.csv` discovery & Kaggle zip preservation ([plot_notebook_summary.py](../h_jepa/scripts/plot_notebook_summary.py), all 5 Kaggle notebooks):**
+   - Discovered from the smoke-test archive that `stable_pretraining` logs `fit/*` metrics into `run_dir/spt/runs/**/metrics.csv`, which was excluded by `SKIP_DIRS = {"spt", ...}` and missed by `plot_notebook_summary.py`.
+   - Updated `plot_notebook_summary.py` to scan both `lightning_logs/version_*/metrics.csv` and `spt/runs/**/metrics.csv`, and match both `fit/*` and `train/*` keys.
+   - Updated all 5 Kaggle zip cells to retain lightweight `metrics.csv`, `hparams.yaml`, and `summary.json` under `spt/runs/` while still skipping heavy `spt` checkpoints.
+3. **Smoke-test budget ([fourroom_mini_smoke_test.ipynb](../notebooks/kaggle/test/fourroom_mini_smoke_test.ipynb)):**
+   - Raised default `MAX_EPOCHS` from `1` (`713` steps = `1.4%` of full training) to `3` (`~2,140` steps, ~22 min on `T4 x2`) so we can clearly inspect gaze lock-on and rising `erank(H)` / `f_H` / `xy R^2` before committing an 8.8-hour full run.
+4. **Verification:** Added `test_coarse_idm_breaks_static_wall_symmetry`; **32/32 pytest tests pass** (including all 11 Hydra DDP zero-unused-param checks) and all 8 notebooks pass Python 3.11 AST validation.
+
+---
+
 ## 2026-12-12 — FourRoom Mini Smoke Test Results (`fourroom_hjepa_l2_soca96`, Seed 42, Kaggle `T4 x2`)
 
 ### 1. Gate #1 — Matched-Batch T4 Efficiency Profile (`bs=64`, `fp16`, `grad_ckpt=false`)

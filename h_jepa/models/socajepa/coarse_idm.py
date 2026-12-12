@@ -17,7 +17,15 @@ from loss import disable_autocast, init_module_weights
 
 
 class CoarseAttentionIDM(nn.Module):
-    """Coarse cell-level attention-pooled Inverse Dynamics Model + Gaze KL bridge."""
+    """Coarse cell-level attention-pooled Inverse Dynamics Model + Gaze KL bridge.
+
+    Scores each coarse cell from temporal-change features ``[delta, |delta|]`` (where
+    ``delta = F_{t+1} - F_t``) without a leading LayerNorm that would erase the magnitude
+    gap between static walls (``delta ≈ 0``) and moving entities (``delta != 0``), plus a
+    learnable ``motion_scale * log1p(rms(delta))`` prior. Pools ``[F_t, delta]`` with
+    ``w_t^IDM = softmax(s_t)`` to regress the ego action ``a_t`` (so uncontrollable
+    moving distractors are down-weighted while controllable ego entities are amplified).
+    """
 
     def __init__(
         self,
@@ -25,18 +33,20 @@ class CoarseAttentionIDM(nn.Module):
         action_dim: int = 10,
         score_hidden_dim: int = 128,
         act_hidden_dim: int = 192,
+        init_motion_scale: float = 2.0,
     ):
         super().__init__()
         pair_dim = int(scout_dim) * 2
         self.scout_dim = int(scout_dim)
         self.action_dim = int(action_dim)
 
+        # No leading LayerNorm: preserve static (delta ≈ 0) vs. moving (delta != 0) scale.
         self.score_mlp = nn.Sequential(
-            nn.LayerNorm(pair_dim),
             nn.Linear(pair_dim, score_hidden_dim),
             nn.GELU(),
             nn.Linear(score_hidden_dim, 1),
         )
+        self.motion_scale = nn.Parameter(torch.tensor(float(init_motion_scale), dtype=torch.float32))
         self.act_mlp = nn.Sequential(
             nn.LayerNorm(pair_dim),
             nn.Linear(pair_dim, act_hidden_dim),
@@ -46,6 +56,9 @@ class CoarseAttentionIDM(nn.Module):
             nn.Linear(act_hidden_dim, self.action_dim),
         )
         self.apply(init_module_weights)
+        # Keep initial learned score delta mild so the motion prior breaks static-wall symmetry cleanly.
+        nn.init.normal_(self.score_mlp[-1].weight, std=0.01)
+        nn.init.zeros_(self.score_mlp[-1].bias)
 
     def forward(
         self,
@@ -78,12 +91,16 @@ class CoarseAttentionIDM(nn.Module):
         with disable_autocast(scout_feats.device):
             f_t = scout_feats[:, :-1].float()  # (B, T-1, C, D)
             f_tp1 = scout_feats[:, 1:].float()  # (B, T-1, C, D)
-            pair = torch.cat([f_t, f_tp1], dim=-1)  # (B, T-1, C, 2D)
+            delta = f_tp1 - f_t  # (B, T-1, C, D)
 
-            # H1: attention-pooled coarse IDM
-            scores = self.score_mlp(pair).squeeze(-1)  # (B, T-1, C)
+            # H1: temporal-change attention-pooled coarse IDM
+            score_in = torch.cat([delta, delta.abs()], dim=-1)  # (B, T-1, C, 2D)
+            motion_mag = torch.log1p(delta.pow(2).mean(dim=-1).add(1e-8).sqrt())  # (B, T-1, C)
+            scores = self.score_mlp(score_in).squeeze(-1) + self.motion_scale.float() * motion_mag
             w_idm = torch.softmax(scores, dim=-1)  # (B, T-1, C)
-            pooled = (w_idm.unsqueeze(-1) * pair).sum(dim=-2)  # (B, T-1, 2D)
+
+            act_pair = torch.cat([f_t, delta], dim=-1)  # (B, T-1, C, 2D)
+            pooled = (w_idm.unsqueeze(-1) * act_pair).sum(dim=-2)  # (B, T-1, 2D)
             pred_act = self.act_mlp(pooled)  # (B, T-1, A)
 
             target_act = actions[:, : T - 1].float().detach()

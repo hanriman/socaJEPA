@@ -54,6 +54,10 @@ def visualize_splits(
     num_samples: int = 4,
     device: torch.device,
 ) -> None:
+    try:
+        import hdf5plugin  # noqa: F401 - registers Blosc/LZ4/Zstd HDF5 filters
+    except ImportError:
+        pass
     import h5py
     import matplotlib
     matplotlib.use("Agg")

@@ -146,6 +146,10 @@ def evaluate_checkpoint(
     frameskip: int = 5,
     device: torch.device,
 ) -> dict:
+    try:
+        import hdf5plugin  # noqa: F401 - registers Blosc/LZ4/Zstd HDF5 filters
+    except ImportError:
+        pass
     import h5py
 
     wm = torch.load(ckpt_path, map_location=device, weights_only=False)

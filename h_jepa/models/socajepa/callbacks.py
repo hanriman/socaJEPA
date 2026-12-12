@@ -85,7 +85,7 @@ class GpuVramAndThroughputCallback(_CallbackBase):
                 "train/sys/epoch_median_step_ms": median_ms,
             },
             on_epoch=True,
-            sync_dist=False,
+            sync_dist=True,
         )
 
         if not getattr(trainer, "is_global_zero", True):

@@ -8,10 +8,21 @@ from .rope import (
     compute_2d_rope,
     make_rope_periods,
 )
+from .tokenizer import GazeHead, QuadTreeTokenizer, TinyCoarseScout, TokenizerOutput
+from .vit import SOCA_VIT_CONFIGS, SocaAttention, SocaBlock, SocaEncoderOutput, SocaViT
 
 __all__ = [
+    "GazeHead",
     "GeomPosMLP",
+    "QuadTreeTokenizer",
     "RoPE",
+    "SOCA_VIT_CONFIGS",
+    "SocaAttention",
+    "SocaBlock",
+    "SocaEncoderOutput",
+    "SocaViT",
+    "TinyCoarseScout",
+    "TokenizerOutput",
     "apply_2d_rope",
     "build_quadtree_grid_geometry",
     "compute_2d_rope",

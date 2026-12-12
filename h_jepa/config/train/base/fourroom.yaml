@@ -42,6 +42,9 @@ trainer:
   precision: bf16-mixed
   gradient_clip_val: 1.0
   num_sanity_val_steps: 1
+  sync_batchnorm: null
+  limit_train_batches: null
+  limit_val_batches: null
 loader:
   batch_size: 128
   num_workers: ${num_workers}

@@ -362,8 +362,9 @@ def run(cfg):
             or (isinstance(n_devs, list) and len(n_devs) > 1)
             or (n_devs == "auto" and torch.cuda.device_count() > 1)
         )
-        if multi_gpu:
-            trainer_kwargs["sync_batchnorm"] = True
+        trainer_kwargs["sync_batchnorm"] = bool(multi_gpu)
+    # Drop null optional Trainer kwargs (e.g. limit_train_batches/limit_val_batches) so Lightning uses defaults.
+    trainer_kwargs = {k: v for k, v in trainer_kwargs.items() if v is not None}
 
     trainer = pl.Trainer(
         **trainer_kwargs,

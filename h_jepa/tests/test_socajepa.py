@@ -1,0 +1,286 @@
+"""Unit test suite for socaJEPA Level-1 modules, H-JEPA integration, and Hydra configs."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+
+HJEPA_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = HJEPA_DIR.parent
+for p in (str(REPO_ROOT), str(HJEPA_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from hjepa_utils import create_world_model, hjepa_forward
+from models.socajepa import (
+    CoarseAttentionIDM,
+    GeomPosMLP,
+    QuadTreeTokenizer,
+    SocaViT,
+    apply_2d_rope,
+    build_quadtree_grid_geometry,
+    classify_representation_status,
+    compute_2d_rope,
+    compute_representation_health,
+    make_rope_periods,
+)
+
+
+def _register_eval_resolver():
+    if not OmegaConf.has_resolver("eval"):
+        OmegaConf.register_new_resolver("eval", eval)
+
+
+def test_grid_geometry_and_quadrant_child_alignment():
+    coarse_geom, fine_geom = build_quadtree_grid_geometry(8)
+    assert coarse_geom.shape == (64, 3)
+    assert fine_geom.shape == (64, 4, 3)
+    # Every coarse cell center must be the exact mean of its 4 quadrant children.
+    assert torch.allclose(fine_geom[..., :2].mean(dim=1), coarse_geom[..., :2], atol=1e-6)
+    assert torch.all(coarse_geom[..., 2] == 1.0)
+    assert torch.all(fine_geom[..., 2] == 0.0)
+
+    # Verify pixel-to-token spatial alignment on a 64x64 (P=4) image.
+    tok = QuadTreeTokenizer(image_size=64, patch_size=4, embed_dim=16, mode="quadtree_b", num_splits=64, num_rand_splits=0)
+    with torch.no_grad():
+        tok.patch_proj.weight.fill_(1.0)
+        tok.patch_proj.bias.zero_()
+    # Activate a single fine patch at coarse cell (r=3, c=5), child (dr=1, dc=0) -> fine (7, 10)
+    img = torch.zeros(1, 3, 64, 64)
+    img[:, :, 7 * 4 : 8 * 4, 10 * 4 : 11 * 4] = 1.0
+    out = tok(img)
+    # Fine tokens start at index 64, grouped by split_idx order.
+    fine_tokens = out.tokens[0, 64:]  # (256, 16)
+    fine_geoms = out.geom[0, 64:]  # (256, 3)
+    active = fine_tokens.abs().sum(dim=-1) > 0
+    assert active.sum().item() == 1
+    active_geom = fine_geoms[active][0]
+    expected_cx = (2.0 * 10 + 1.0) / 16.0 - 1.0
+    expected_cy = (2.0 * 7 + 1.0) / 16.0 - 1.0
+    assert torch.allclose(active_geom[:2], torch.tensor([expected_cx, expected_cy]), atol=1e-6)
+
+
+def test_rope_cls_unrotated_and_autocast_safe():
+    periods = make_rope_periods(head_dim=64, base=100.0)
+    coarse_geom, _ = build_quadtree_grid_geometry(8)
+    pos = coarse_geom[None, :, :2]
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        rope = compute_2d_rope(positions=pos, periods=periods, rope_scale=8.0)
+        assert rope.sin.dtype == torch.float32
+        assert rope.cos.dtype == torch.float32
+        x = torch.randn(1, 3, 65, 64, dtype=torch.bfloat16)
+        y = apply_2d_rope(x, rope)
+        assert y.dtype == torch.bfloat16
+        assert torch.allclose(x[:, :, :1], y[:, :, :1])
+        assert not torch.allclose(x[:, :, 1:], y[:, :, 1:])
+
+    mlp = GeomPosMLP(embed_dim=192)
+    assert torch.allclose(mlp(coarse_geom[None]), torch.zeros(1, 64, 192))
+
+
+@pytest.mark.parametrize(
+    "img_size,patch_size",
+    [(224, 14), (64, 4)],
+)
+@pytest.mark.parametrize(
+    "mode,expected_tokens",
+    [
+        ("quadtree_b", 97),
+        ("quadtree_a", 89),
+        ("random_split", 97),
+        ("uniform_64", 65),
+    ],
+)
+def test_socavit_shapes_across_resolutions_and_modes(img_size, patch_size, mode, expected_tokens):
+    model = SocaViT(size="tiny", image_size=img_size, patch_size=patch_size, mode=mode)
+    x = torch.randn(2, 3, img_size, img_size)
+    out = model(x)
+    assert out.last_hidden_state.shape == (2, expected_tokens, 192)
+    assert model.num_tokens == expected_tokens
+    if mode in ("quadtree_b", "quadtree_a"):
+        assert out.scout_feats.shape == (2, 64, 96)
+        assert out.gaze_logits.shape == (2, 64)
+        assert out.split_indices.shape == (2, 8)
+    elif mode == "random_split":
+        assert out.scout_feats is None and out.gaze_logits is None
+        assert out.split_indices.shape == (2, 8)
+    else:
+        assert out.scout_feats is None and out.gaze_logits is None and out.split_indices is None
+
+
+def test_stateless_eval_determinism_and_train_exploration():
+    torch.manual_seed(7)
+    model = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b", num_splits=8, num_rand_splits=2)
+    x = torch.randn(3, 3, 64, 64)
+
+    # Train mode must select 8 distinct cell indices per frame (6 exploit + 2 random).
+    model.train()
+    out_tr = model(x)
+    for b in range(3):
+        assert out_tr.split_indices[b].unique().numel() == 8
+
+    # Eval mode must be deterministic (m_rand=0) and identical for single-frame o_goal.
+    model.eval()
+    out_e1 = model(x)
+    out_e2 = model(x)
+    assert torch.equal(out_e1.split_indices, out_e2.split_indices)
+    assert torch.allclose(out_e1.last_hidden_state, out_e2.last_hidden_state, atol=1e-6)
+    out_single = model(x[1:2])
+    assert torch.equal(out_single.split_indices[0], out_e1.split_indices[1])
+    assert torch.allclose(out_single.last_hidden_state[0], out_e1.last_hidden_state[1], atol=1e-5)
+
+
+def test_dual_gradient_flow_gate2():
+    """Stage-0 Gate #2: verify both H3 STE and H1/H2 IDM deliver finite non-zero gradients to g_phi."""
+    torch.manual_seed(42)
+    x = torch.randn(2, 3, 64, 64)
+
+    # 1. H3 STE alone (no IDM/KL): must produce finite non-zero grad on gaze_head and scout.
+    m_ste = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b", ste_enabled=True)
+    out = m_ste(x)
+    out.last_hidden_state[:, 0].pow(2).mean().backward()
+    gaze_grad = sum(p.grad.pow(2).sum() for p in m_ste.tokenizer.gaze_head.parameters() if p.grad is not None).sqrt()
+    scout_grad = sum(p.grad.pow(2).sum() for p in m_ste.tokenizer.scout.parameters() if p.grad is not None).sqrt()
+    assert torch.isfinite(gaze_grad) and gaze_grad.item() > 0.0
+    assert torch.isfinite(scout_grad) and scout_grad.item() > 0.0
+
+    # 2. IDM-Only (ste_enabled=False): world-model loss must deliver ZERO grad to gaze_head & scout.
+    m_idm = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b", ste_enabled=False)
+    out_idm = m_idm(x)
+    out_idm.last_hidden_state[:, 0].pow(2).mean().backward()
+    assert all(p.grad is None for p in m_idm.tokenizer.gaze_head.parameters())
+    assert all(p.grad is None for p in m_idm.tokenizer.scout.parameters())
+
+    # 3. H1/H2 CoarseAttentionIDM delivers non-zero grads to scout, score_mlp, and gaze_head
+    #    while strictly blocking H2 KL gradients from flowing back into score_mlp.
+    m_idm.zero_grad()
+    cidm = CoarseAttentionIDM(scout_dim=96, action_dim=10)
+    seq = torch.randn(2, 4, 3, 64, 64)
+    out_seq = m_idm(seq.reshape(8, 3, 64, 64))
+    f_seq = out_seq.scout_feats.reshape(2, 4, 64, 96)
+    l_seq = out_seq.gaze_logits.reshape(2, 4, 64)
+    acts = torch.randn(2, 4, 10)
+    res = cidm(f_seq, l_seq, acts)
+    res["gaze_kl_loss"].backward(retain_graph=True)
+    h2_gaze_grad = sum(p.grad.pow(2).sum() for p in m_idm.tokenizer.gaze_head.parameters() if p.grad is not None).sqrt()
+    assert torch.isfinite(h2_gaze_grad) and h2_gaze_grad.item() > 0.0
+    assert all(p.grad is None or p.grad.abs().sum() == 0 for p in cidm.score_mlp.parameters())
+    res["idm_loss"].backward()
+    h1_score_grad = sum(p.grad.pow(2).sum() for p in cidm.score_mlp.parameters() if p.grad is not None).sqrt()
+    assert torch.isfinite(h1_score_grad) and h1_score_grad.item() > 0.0
+
+
+def test_sparse_level1_encode_temporal_alignment():
+    """Verify H1/H2 receive strictly consecutive Level-1 cropped scout maps under sparse encoding."""
+    _register_eval_resolver()
+    cfg = OmegaConf.create({
+        "num_levels": 2, "img_size": 64, "patch_size": 4,
+        "data": {"dataset": {"level1": {"frameskip": 5}}},
+        "level1": {
+            "wm": {"history_size": 3, "rollout_n": 1, "embed_dim": 192, "use_proprio": False, "action_dim": 2},
+            "encoder": {"type": "socajepa", "scale": "tiny", "mode": "quadtree_b", "num_rand_splits": 0, "projector": {"type": "mlp"}},
+            "coarse_idm": {"enabled": True, "lambda_idm": 0.1, "lambda_gaze": 0.02},
+            "predictor": {"depth": 2, "heads": 3, "mlp_dim": 256, "dim_head": 64, "dropout": 0.0, "emb_dropout": 0.0, "hidden_dim": 192, "projector": {"type": "mlp"}},
+            "loss": {"embed": {"sigreg": {"enabled": True, "weight": 0.18}}},
+        },
+        "level2": {
+            "stride": 2, "window_size": 1,
+            "wm": {"history_size": 3, "rollout_n": 1, "embed_dim": 192, "use_proprio": False},
+            "encoder": {"type": "latent_mlp", "input_dim": 192, "hidden_dim": 384, "final_ln": False, "output_dim": 192, "projector": {"type": "identity"}},
+            "action_encoder": {"output_dim": 4, "input_dim": 192, "max_chunk": 3, "queue_size": 100},
+            "action_embed": {"patch_embed": False, "input_dim": 4},
+            "predictor": {"depth": 2, "heads": 3, "mlp_dim": 256, "dim_head": 64, "dropout": 0.0, "emb_dropout": 0.0, "hidden_dim": 192, "projector": {"type": "mlp"}},
+            "loss": {"embed": {"sigreg": {"enabled": True, "weight": 0.18}}},
+        },
+    })
+    wm, _ = create_world_model(cfg)
+    wm.eval()
+    batch = {"pixels_level1": torch.randn(2, 7, 3, 64, 64), "action_level1": torch.randn(2, 7, 10)}
+    out = wm.encode_hierarchical(batch, sparse_level1_encode=True)
+    assert out["scout_feats_1"].shape == (2, 4, 64, 96)
+    assert out["gaze_logits_1"].shape == (2, 4, 64)
+    assert out["action_level1"].shape == (2, 4, 10)
+    direct = wm.get_level(1).encoder.encoder(out["pixels_level1"].reshape(-1, 3, 64, 64))
+    assert torch.allclose(out["scout_feats_1"].reshape(-1, 64, 96), direct.scout_feats, atol=1e-5)
+    assert torch.allclose(out["gaze_logits_1"].reshape(-1, 64), direct.gaze_logits, atol=1e-5)
+
+
+def test_antmaze_fusion_encoder_end_to_end():
+    """Verify AntMaze L2 config (64x64, P=4, use_proprio=True) trains end-to-end with H1/H2/H3."""
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(config_name="ant_hjepa_l2_soca96")
+    wm, losses = create_world_model(cfg)
+    logged = {}
+    mod = SimpleNamespace(model=wm, global_step=0, log_dict=lambda d, **kw: logged.update(d), **losses)
+    batch = {
+        "pixels_level1": torch.randn(2, 7, 3, 64, 64),
+        "proprio_level1": torch.randn(2, 7, 27),
+        "action_level1": torch.randn(2, 7, 40),
+    }
+    out = hjepa_forward(mod, batch, "train", cfg, normalize_batch=lambda b: None)
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+    soca = wm.get_level(1).encoder.pixel_encoder.encoder
+    assert sum(p.grad.abs().sum() for p in soca.tokenizer.gaze_head.parameters()) > 0
+    assert sum(p.grad.abs().sum() for p in wm.get_level(1).coarse_idm.parameters()) > 0
+    assert "train/coarse_idm_loss_level1" in logged and "train/health/erank_h" in logged
+
+
+def test_gradient_checkpointing_parity():
+    torch.manual_seed(0)
+    x = torch.randn(2, 3, 64, 64)
+    m1 = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b", num_rand_splits=0, gradient_checkpointing=False)
+    m2 = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b", num_rand_splits=0, gradient_checkpointing=True)
+    m2.load_state_dict(m1.state_dict())
+    o1, o2 = m1(x), m2(x)
+    assert torch.allclose(o1.last_hidden_state, o2.last_hidden_state, atol=1e-5)
+    o1.last_hidden_state[:, 0].pow(2).mean().backward()
+    o2.last_hidden_state[:, 0].pow(2).mean().backward()
+    for p1, p2 in zip(m1.parameters(), m2.parameters()):
+        if p1.grad is not None:
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5)
+
+
+def test_representation_health_diagnostics():
+    torch.manual_seed(0)
+    h_norm = torch.randn(256, 64)
+    z_norm = torch.randn(256, 64)
+    res_n = compute_representation_health(h_norm, z_norm)
+    assert res_n["status"] == "N" and res_n["f_h"] > 0.9 and res_n["erank_h"] > 30
+
+    # Offset / mean-dominated pre-projector H with full-rank Z -> 'O'
+    h_offset = torch.randn(256, 64) * 0.05 + 5.0
+    res_o = compute_representation_health(h_offset, z_norm)
+    assert res_o["status"] == "O" and res_o["f_h"] < 0.5
+
+    # Complete collapse -> 'C'
+    res_c = compute_representation_health(torch.zeros(64, 32), torch.zeros(64, 32))
+    assert res_c["status"] == "C"
+    assert classify_representation_status(10.0, 40.0, 0.9) == "D"
+
+
+def test_all_hydra_configs_compose_without_hjepa_home():
+    _register_eval_resolver()
+    old = os.environ.pop("HJEPA_HOME", None)
+    try:
+        root = HJEPA_DIR / "config"
+        for sub in ("train", "eval", "probing"):
+            cfg_dir = str((root / sub).resolve())
+            names = sorted(p.stem for p in (root / sub).glob("*.yaml"))
+            assert len(names) > 0
+            with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+                for name in names:
+                    cfg = compose(config_name=name)
+                    OmegaConf.to_container(cfg, resolve=True)
+    finally:
+        if old is not None:
+            os.environ["HJEPA_HOME"] = old

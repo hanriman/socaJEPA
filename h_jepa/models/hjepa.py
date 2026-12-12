@@ -103,6 +103,10 @@ class HJEPA(nn.Module):
 			f"embed_{level}",
 			f"pixel_embed_{level}",
 			f"proprio_embed_{level}",
+			f"pre_proj_{level}",
+			f"scout_feats_{level}",
+			f"gaze_logits_{level}",
+			f"split_indices_{level}",
 			f"action_{level}",
 		}
 		ref_keys = [f"embed_{level}", f"action_{level}"]
@@ -187,7 +191,15 @@ class HJEPA(nn.Module):
 		level_out = self.jepas[0].encode(sparse_info, key=key)
 
 		seq_len = ref.size(1)
-		for output_name in ("embed", "pixel_embed", "proprio_embed"):
+		for output_name in (
+			"embed",
+			"pixel_embed",
+			"proprio_embed",
+			"pre_proj",
+			"scout_feats",
+			"gaze_logits",
+			"split_indices",
+		):
 			sparse = level_out.get(f"{output_name}_0")
 			if sparse is None:
 				continue
@@ -217,6 +229,10 @@ class HJEPA(nn.Module):
 				or info_key.startswith("embed_")
 				or info_key.startswith("pixel_embed_")
 				or info_key.startswith("proprio_embed_")
+				or info_key.startswith("pre_proj_")
+				or info_key.startswith("scout_feats_")
+				or info_key.startswith("gaze_logits_")
+				or info_key.startswith("split_indices_")
 				or info_key.startswith("proprio_input")
 			):
 				continue

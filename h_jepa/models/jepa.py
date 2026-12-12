@@ -58,7 +58,14 @@ class ProjectedEncoder(nn.Module):
 
     def encode_info(self, info, *, key: str, allow_cls_token: bool = True):
         x = rearrange(info[key].float(), "b t ... -> (b t) ...")
-        return {"embed": self(x, allow_cls_token=allow_cls_token)}
+        output = _run_encoder(self.encoder, x)
+        hidden = _split_encoder_output(output, allow_cls_token=allow_cls_token)
+        result = {"embed": self.projector(hidden), "pre_proj": hidden}
+        for attr in ("scout_feats", "gaze_logits", "split_indices"):
+            val = getattr(output, attr, None)
+            if val is not None:
+                result[attr] = val
+        return result
 
 
 class FusionEncoder(nn.Module):
@@ -84,22 +91,28 @@ class FusionEncoder(nn.Module):
                 f"'{self.proprio_key}' is missing from input"
             )
 
-        pixel_embed = self.pixel_encoder.encode_info(
+        pixel_out = self.pixel_encoder.encode_info(
             info,
             key=key,
             allow_cls_token=allow_cls_token,
-        )["embed"]
+        )
+        pixel_embed = pixel_out["embed"]
         proprio_embed = self.proprio_encoder.encode_info(
             info,
             key=self.proprio_key,
             allow_cls_token=allow_cls_token,
         )["embed"]
         embed = self.projector(torch.cat([pixel_embed, proprio_embed], dim=-1))
-        return {
+        result = {
             "embed": embed,
             "pixel_embed": pixel_embed,
             "proprio_embed": proprio_embed,
+            "pre_proj": pixel_out.get("pre_proj", pixel_embed),
         }
+        for attr in ("scout_feats", "gaze_logits", "split_indices"):
+            if attr in pixel_out:
+                result[attr] = pixel_out[attr]
+        return result
 
 
 class ProjectedPredictor(nn.Module):

@@ -8,6 +8,7 @@ from .encoders import (
 )
 from .hf_vit import create_hf_vit
 from .seq_encoder import FlattenedSequenceEncoder
+from ..socajepa import SocaViT
 
 
 def build_encoder(
@@ -52,6 +53,19 @@ def build_encoder(
         encoder = create_hf_vit(**encoder_kwargs)
         hidden_dim = int(encoder.config.hidden_size)
         return encoder, hidden_dim
+
+    if encoder_type == "socajepa":
+        if "size" not in encoder_kwargs and "scale" in encoder_kwargs:
+            encoder_kwargs["size"] = encoder_kwargs.pop("scale")
+        if "size" not in encoder_kwargs:
+            encoder_kwargs["size"] = "tiny"
+        if "patch_size" not in encoder_kwargs and default_patch_size is not None:
+            encoder_kwargs["patch_size"] = default_patch_size
+        if "image_size" not in encoder_kwargs and default_image_size is not None:
+            encoder_kwargs["image_size"] = default_image_size
+
+        encoder = SocaViT(**encoder_kwargs)
+        return encoder, int(encoder.embed_dim)
 
     if encoder_type == "mlp":
         return build_mlp_encoder(encoder_kwargs)

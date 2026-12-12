@@ -15,6 +15,7 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
 from hjepa_utils import create_world_model, hjepa_forward
+from models.socajepa.callbacks import GpuVramAndThroughputCallback, SocaGazeGradNormCallback
 from utils import (
     ModelObjectCallBack,
     DebugArtifactCleanupCallback,
@@ -95,30 +96,6 @@ class ResumableManager(spt.Manager):
                 raise
             logging.warning(f"Requeue with nothing to resume from; starting fresh ({e})")
             return None, None
-
-
-class SocaGazeGradNormCallback(pl.Callback):
-    """Log L2 gradient norms of socaJEPA gaze_head and scout before optimizer.step()."""
-
-    def on_before_optimizer_step(self, trainer, pl_module, optimizer):
-        from models.socajepa import SocaViT
-
-        soca = None
-        for mod in pl_module.model.get_level(1).modules():
-            if isinstance(mod, SocaViT):
-                soca = mod
-                break
-        if soca is None or soca.tokenizer.gaze_head is None:
-            return
-        for tag, submod in (("gaze_head", soca.tokenizer.gaze_head), ("scout", soca.tokenizer.scout)):
-            if submod is None:
-                continue
-            grads = [p.grad.detach().float() for p in submod.parameters() if p.grad is not None]
-            if not grads:
-                continue
-            grad_norm = torch.sqrt(sum((g * g).sum() for g in grads))
-            if torch.isfinite(grad_norm):
-                pl_module.log(f"train/soca/{tag}_grad_norm", grad_norm, on_step=True, sync_dist=False)
 
 
 def _build_hjepa_optimizer_factory(model, cfg):
@@ -376,6 +353,7 @@ def run(cfg):
         final_probing_decoding_eval_callback,
         lr_callback,
         SocaGazeGradNormCallback(),
+        GpuVramAndThroughputCallback(run_dir=run_dir, log_every_n_steps=50),
         ],
         logger=logger,
         enable_checkpointing=False,

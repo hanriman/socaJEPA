@@ -284,3 +284,28 @@ def test_all_hydra_configs_compose_without_hjepa_home():
     finally:
         if old is not None:
             os.environ["HJEPA_HOME"] = old
+
+
+def test_vram_and_throughput_callback_writes_summary(tmp_path):
+    import json
+    from models.socajepa.callbacks import GpuVramAndThroughputCallback
+
+    cb = GpuVramAndThroughputCallback(run_dir=tmp_path, log_every_n_steps=1)
+    logged = {}
+    trainer = SimpleNamespace(is_global_zero=True, current_epoch=0)
+    pl_module = SimpleNamespace(
+        device=torch.device("cpu"),
+        log_dict=lambda d, **kw: logged.update(d),
+    )
+    cb.on_train_epoch_start(trainer, pl_module)
+    cb.on_train_batch_start(trainer, pl_module, None, 0)
+    cb.on_train_batch_end(trainer, pl_module, None, None, 0)
+    cb.on_train_epoch_end(trainer, pl_module)
+
+    assert "train/sys/step_ms" in logged
+    assert "train/sys/epoch_sec" in logged
+    out_file = tmp_path / "train_efficiency.json"
+    assert out_file.is_file()
+    data = json.loads(out_file.read_text())
+    assert data["epochs"][0]["num_steps"] == 1
+

@@ -1,0 +1,138 @@
+"""Lightning training callbacks for socaJEPA GPU VRAM, throughput, and gaze gradient logging."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import torch
+
+try:
+    import lightning as pl
+
+    _CallbackBase = pl.Callback
+except ImportError:  # pragma: no cover - allows minimal CPU unit tests without lightning
+    class _CallbackBase:  # type: ignore[no-redef]
+        pass
+
+
+class GpuVramAndThroughputCallback(_CallbackBase):
+    """Log GPU VRAM (alloc/peak/reserved) and step/epoch wall-clock throughput during training."""
+
+    def __init__(self, run_dir: Path, log_every_n_steps: int = 50):
+        super().__init__()
+        self.run_dir = Path(run_dir)
+        self.log_every_n_steps = max(1, int(log_every_n_steps))
+        self._epoch_t0: float | None = None
+        self._batch_t0: float | None = None
+        self._step_times_ms: list[float] = []
+        self._epoch_records: list[dict] = []
+
+    def on_train_epoch_start(self, trainer, pl_module):
+        self._epoch_t0 = time.perf_counter()
+        self._step_times_ms = []
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(pl_module.device)
+
+    def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+        self._batch_t0 = time.perf_counter()
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        if self._batch_t0 is not None:
+            step_ms = (time.perf_counter() - self._batch_t0) * 1000.0
+            self._step_times_ms.append(step_ms)
+        else:
+            step_ms = 0.0
+
+        if batch_idx % self.log_every_n_steps != 0:
+            return
+
+        metrics = {"train/sys/step_ms": step_ms}
+        if torch.cuda.is_available():
+            dev = pl_module.device
+            gb = float(1024**3)
+            metrics["train/sys/vram_alloc_gb"] = torch.cuda.memory_allocated(dev) / gb
+            metrics["train/sys/vram_peak_alloc_gb"] = torch.cuda.max_memory_allocated(dev) / gb
+            metrics["train/sys/vram_peak_reserved_gb"] = torch.cuda.max_memory_reserved(dev) / gb
+        pl_module.log_dict(metrics, on_step=True, sync_dist=False)
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        epoch_sec = (time.perf_counter() - self._epoch_t0) if self._epoch_t0 is not None else 0.0
+        times = sorted(self._step_times_ms)
+        median_ms = times[len(times) // 2] if times else 0.0
+        mean_ms = (sum(times) / len(times)) if times else 0.0
+        if torch.cuda.is_available():
+            dev = pl_module.device
+            gb = float(1024**3)
+            peak_alloc_gb = torch.cuda.max_memory_allocated(dev) / gb
+            peak_res_gb = torch.cuda.max_memory_reserved(dev) / gb
+            gpu_name = torch.cuda.get_device_name(dev)
+        else:
+            peak_alloc_gb = 0.0
+            peak_res_gb = 0.0
+            gpu_name = "cpu"
+
+        pl_module.log_dict(
+            {
+                "train/sys/epoch_sec": epoch_sec,
+                "train/sys/epoch_peak_vram_alloc_gb": peak_alloc_gb,
+                "train/sys/epoch_peak_vram_reserved_gb": peak_res_gb,
+                "train/sys/epoch_median_step_ms": median_ms,
+            },
+            on_epoch=True,
+            sync_dist=False,
+        )
+
+        if not getattr(trainer, "is_global_zero", True):
+            return
+
+        rec = {
+            "epoch": int(getattr(trainer, "current_epoch", len(self._epoch_records))),
+            "device": gpu_name,
+            "num_steps": len(times),
+            "epoch_sec": round(epoch_sec, 2),
+            "median_step_ms": round(median_ms, 2),
+            "mean_step_ms": round(mean_ms, 2),
+            "peak_alloc_gb": round(peak_alloc_gb, 3),
+            "peak_reserved_gb": round(peak_res_gb, 3),
+        }
+        self._epoch_records.append(rec)
+        print(
+            f"[Efficiency] Epoch {rec['epoch']} | {gpu_name} | "
+            f"peak_alloc={rec['peak_alloc_gb']:.2f} GB | peak_reserved={rec['peak_reserved_gb']:.2f} GB | "
+            f"epoch_time={rec['epoch_sec']:.1f}s | median={rec['median_step_ms']:.1f} ms/step",
+            flush=True,
+        )
+        summary = {
+            "device": gpu_name,
+            "max_peak_alloc_gb": round(max(r["peak_alloc_gb"] for r in self._epoch_records), 3),
+            "max_peak_reserved_gb": round(max(r["peak_reserved_gb"] for r in self._epoch_records), 3),
+            "epochs": self._epoch_records,
+        }
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "train_efficiency.json").write_text(json.dumps(summary, indent=2) + "\n")
+
+
+class SocaGazeGradNormCallback(_CallbackBase):
+    """Log L2 gradient norms of socaJEPA gaze_head and scout before optimizer.step()."""
+
+    def on_before_optimizer_step(self, trainer, pl_module, optimizer):
+        from models.socajepa import SocaViT
+
+        soca = None
+        for mod in pl_module.model.get_level(1).modules():
+            if isinstance(mod, SocaViT):
+                soca = mod
+                break
+        if soca is None or soca.tokenizer.gaze_head is None:
+            return
+        for tag, submod in (("gaze_head", soca.tokenizer.gaze_head), ("scout", soca.tokenizer.scout)):
+            if submod is None:
+                continue
+            grads = [p.grad.detach().float() for p in submod.parameters() if p.grad is not None]
+            if not grads:
+                continue
+            grad_norm = torch.sqrt(sum((g * g).sum() for g in grads))
+            if torch.isfinite(grad_norm):
+                pl_module.log(f"train/soca/{tag}_grad_norm", grad_norm, on_step=True, sync_dist=False)

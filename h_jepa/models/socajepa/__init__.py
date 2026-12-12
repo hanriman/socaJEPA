@@ -1,6 +1,13 @@
 """socaJEPA: Self-Supervised Object-Centric Active JEPA Level-1 modules."""
 
 from .coarse_idm import CoarseAttentionIDM
+from .diagnostics import (
+    classify_representation_status,
+    compute_effective_rank,
+    compute_mean_off_diag_cosine,
+    compute_representation_health,
+    compute_variation_energy_fraction,
+)
 from .rope import (
     GeomPosMLP,
     RoPE,

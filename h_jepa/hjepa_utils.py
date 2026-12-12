@@ -166,6 +166,26 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             output[f"idm_loss{level_suffix}"] = idm_loss
             level_loss = level_loss + idm_coeff * idm_loss
 
+        if level == 1 and getattr(jepa, "coarse_idm", None) is not None:
+            cidm_cfg = level_cfg.get("coarse_idm", {})
+            lambda_idm = float(cidm_cfg.get("lambda_idm", 0.0))
+            lambda_gaze = float(cidm_cfg.get("lambda_gaze", 0.0))
+            if "scout_feats_1" in output and "gaze_logits_1" in output and "action_level1" in output:
+                cidm_out = jepa.coarse_idm(
+                    output["scout_feats_1"],
+                    output["gaze_logits_1"],
+                    output["action_level1"],
+                )
+                output["coarse_idm_loss_level1"] = cidm_out["idm_loss"]
+                output["gaze_kl_loss_level1"] = cidm_out["gaze_kl_loss"]
+                output["idm_entropy_level1"] = cidm_out["idm_entropy"]
+                output["gaze_entropy_level1"] = cidm_out["gaze_entropy"]
+                output["idm_max_weight_level1"] = cidm_out["idm_max_weight"]
+                if lambda_idm > 0:
+                    level_loss = level_loss + lambda_idm * cidm_out["idm_loss"]
+                if lambda_gaze > 0:
+                    level_loss = level_loss + lambda_gaze * cidm_out["gaze_kl_loss"]
+
         if level_loss is None:
             continue
         output[f"loss{level_suffix}"] = level_loss
@@ -180,7 +200,27 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
 
     output["loss"] = total_loss
 
-    losses_dict = {f"{stage}/{k}": v.detach() for k, v in output.items() if "loss" in k}
+    losses_dict = {
+        f"{stage}/{k}": v.detach()
+        for k, v in output.items()
+        if "loss" in k or "entropy" in k or "idm_max_weight" in k
+    }
+    # Periodic read-only SADL representation health diagnostics (zero training cost).
+    health_every = int(cfg.get("health_log_every", 200))
+    step_idx = int(getattr(self, "global_step", 0))
+    if (
+        "pre_proj_1" in output
+        and "embed_1" in output
+        and (stage == "val" or (health_every > 0 and step_idx % health_every == 0))
+    ):
+        from models.socajepa.diagnostics import compute_representation_health
+
+        health = compute_representation_health(output["pre_proj_1"], output["embed_1"])
+        for hk in ("erank_h", "erank_z", "f_h", "cos_h", "cos_z"):
+            losses_dict[f"{stage}/health/{hk}"] = torch.tensor(
+                health[hk], device=output["embed_1"].device, dtype=torch.float32
+            )
+
     self.log_dict(losses_dict, on_step=True, sync_dist=True)
 
     return output
@@ -338,6 +378,33 @@ def create_world_model(cfg):
                     action_dim=int(level_cfg.predictor.action_dim),
                 )
             )
+
+        if level == 1:
+            cidm_cfg = level_cfg.get("coarse_idm", None)
+            if (
+                cidm_cfg is not None
+                and bool(cidm_cfg.get("enabled", False))
+                and (
+                    float(cidm_cfg.get("lambda_idm", 0.0)) > 0
+                    or float(cidm_cfg.get("lambda_gaze", 0.0)) > 0
+                )
+            ):
+                from models.socajepa import CoarseAttentionIDM
+
+                # Locate SocaViT scout_dim (handles both ProjectedEncoder and FusionEncoder).
+                enc_root = (
+                    encoder.pixel_encoder.encoder
+                    if hasattr(encoder, "pixel_encoder")
+                    else encoder.encoder
+                )
+                scout_dim = int(getattr(getattr(enc_root, "config", None), "scout_dim", 96))
+                l1_action_dim = int(cfg.data.dataset.level1.frameskip) * int(cfg.level1.wm.action_dim)
+                jepa.coarse_idm = CoarseAttentionIDM(
+                    scout_dim=scout_dim,
+                    action_dim=l1_action_dim,
+                    score_hidden_dim=int(cidm_cfg.get("score_hidden_dim", 128)),
+                    act_hidden_dim=int(cidm_cfg.get("act_hidden_dim", 192)),
+                )
 
         jepas.append(jepa)
 

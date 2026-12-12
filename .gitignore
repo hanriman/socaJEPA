@@ -1,0 +1,41 @@
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Editor swap files
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Cloned reference repos & downloaded papers (keep README index only)
+sketchs/references/*
+!sketchs/references/README.md
+
+# Data, checkpoints, logs, outputs
+*.h5
+*.h5.zst
+*.tar.zst
+*.ckpt
+*.pt
+*.pth
+*.png
+*.jpg
+*.mp4
+*.gif
+outputs/
+multirun/
+wandb/
+runs/
+ckpts/
+h_jepa/assets/eval_trajs/

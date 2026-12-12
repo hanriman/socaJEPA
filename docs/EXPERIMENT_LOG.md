@@ -1,13 +1,65 @@
-# socaJEPA Experiment Log (19-Run Uniform `H-JEPA L2` Matrix)
+# socaJEPA Research & Experiment Log (Latest First)
 
-Tracks every run across **Stage 0 (Gate)**, **Stage 1 (Surgical Ablations)**, and **Stage 2 (Main 3-Seed Table + Zero-Shot OOD)** on seeds `{42, 43, 44}`.
+Reverse-chronological record of every **design & implementation choice, mistake, fix, and empirical finding** in **socaJEPA**. Latest entries always go at the top. For the full technical specification see [spec.md](spec.md).
+
+---
+
+## 2026-12-12 — Kaggle End-of-Session Zip Export & `kaggle/test/` Smoke Notebooks (`5665e83`, `e7e0b5f`)
+
+### What Was Done
+- Connected repo to `https://github.com/hanriman/socaJEPA.git` (`main`) and updated all 8 notebooks (`5` Kaggle + `3` Colab) to clone/pull from `hanriman/socaJEPA`.
+- Added notebook-level start/end/total-elapsed timers and per-cell start/end/elapsed timers across every code cell in all 8 notebooks.
+- Configured all 3 Colab `L4` notebooks (`pusht`, `cube`, `antmaze`) to mount Google Drive and persist checkpoints, profiles, X-rays, and split overlays under `MyDrive/Document/research/socaJEPA`.
+- Updated all Kaggle `T4 x2` notebooks to store repo clones and multi-GB `.h5` datasets in `/tmp/` (avoiding Kaggle's 20 GB `/kaggle/working` cap) and package checkpoints, logs, profiles, X-rays, and PNG overlays into `/kaggle/working/socaJEPA_<tag>_<timestamp>.zip` at session end.
+- Added two fast Kaggle smoke/pilot notebooks in `notebooks/kaggle/test/`:
+  - `pusht_10k_smoke_test.ipynb` using `Hanifanrn/pusht-10k` (`pusht_expert_train.h5.zst` + `pusht_expert_val.h5`).
+  - `fourroom_mini_smoke_test.ipynb` (`100k`-transition subset, `1` epoch, `5` eval tasks).
+
+### Mistakes Caught & Fixed
+- **IPython `!` inside `if` blocks broke Python AST check:** Using `!git clone` directly inside `if not REPO_DIR.exists():` failed `ast.parse` validation when stripping shell magics. Replaced all shell invocations inside notebooks with `subprocess.run(..., check=True)`, so all 8 notebooks pass strict Python 3.11 `ast.parse`.
+
+---
+
+## 2026-12-12 — Full 5-Phase Codebase Implementation & CPU Verification (`d4575c6`..`d2bcd53`)
+
+### Key Implementation Choices
+1. **Base Codebase (`kevinghst/H-JEPA` over `CleanJepa`):** Audited `HappyFox001/CleanJepa` and rejected it as a base because its `HJEPAWorldModel` uses a different `ActionEmbedder`, lacks proprioception fusion (needed for AntMaze), lacks `FourRoomDistractors` / `Visual AntMaze` eval presets, and breaks parity with the 12 official `jepa-world-models/h-jepa` checkpoints. Built directly on `kevinghst/H-JEPA` and adapted `CleanJepa`'s CUDA-synced profiling protocol (`bench_vram_speed.py`) and read-only `SADL` health metrics (`diagnostics.py`).
+2. **Decoupled `TinyCoarseScout` Stem:** Gave `TinyCoarseScout` (`dim=96`, 2 blocks, 3 heads) its own lightweight `Conv2d(3, 96, P, P)` over the `2×` avg-pooled coarse image (~0.9% overhead) instead of sharing ViT-Tiny's `patch_proj`. This prevents H1 IDM gradients from leaking into ViT-Tiny's visual patch projection and keeps the `IDM-Only` (`ste_enabled=False`) ablation 100% unconfounded.
+3. **Bit-Exact FP16/BF16 H3 STE Formulation:** Implemented the Fine-Minus-Coarse STE bridge as `x_f_sel + (p_sel - p_sel.detach()) * (x_f_sel - x_c_sel)` instead of `x_c_sel + (1 + p_sel - p_sel.detach()) * (x_f_sel - x_c_sel)`. Both have identical analytical gradients (`∂x_tilde/∂p = x_f - x_c`), while the former avoids FP16/BF16 cancellation rounding error so forward passes are bit-exact native fine patches.
+4. **Arena-Centered Continuous 2D SR-RoPE Frequency Scale:** Verified from `aViT` (`avit/canvas.py`) that `[-1, 1]^2` scene positions are multiplied by `rope_scale = 8.0` with `rope_base = 100.0`, placing coordinates in `[-8, 8]` (1 unit = 1 fine patch on a `16×16` grid) with wavelengths spanning `1..100` fine patches. Kept SR-RoPE, `GeomPosMLP`, `GazeHead`, Top-$m$, and `CoarseAttentionIDM` strictly in FP32.
+5. **Temporal Alignment Under `sparse_level1_encode=True`:** Upstream `HJEPA._encode_level1` encodes a sparse union of frames needed by L1 and L2 (whose slots include non-adjacent strided frames). Scattered `scout_feats`, `gaze_logits`, `split_indices`, and `pre_proj` back onto the full clip timeline and cropped them with Level 1's `crop_starts[1]` so H1 (`IDM`) and H2 (`Gaze KL`) run strictly on true consecutive `(t, t+1)` Level-1 transitions paired with `action_level1[:, t]`.
+6. **Generic Resolution Support (`P = H / 16`):** Parameterized `QuadTreeTokenizer` and `SocaViT` by `P = image_size // 16` so the exact same `8×8` coarse + `16×16` fine (`64 + 32 = 96` tokens) architecture runs on both `224×224 (P=14)` (FourRoom, Push-T, Cube) and `64×64 (P=4, use_proprio=true)` (Visual AntMaze via `FusionEncoder`).
+7. **Ported `foveaJEPA` Infra Fixes:** Fast fork-safe per-frame `h5py` reader (`stable_worldmodel/data/dataset.py`, avoiding `65–110×` strided hyperslab slowdown), FP32 `SIGReg` with rank-0 `broadcast(A)` + coalesced STE `all_reduce`, `GradClipModule` `GradScaler.unscale_()`, DDP lockstep non-finite `all_reduce(MAX)`, and auto `sync_batchnorm=True` on multi-GPU DDP.
+
+### Mistakes Caught & Fixed During Build
+- **`transformers` v6 `activation_checkpointing_enable` kwarg mismatch:** Initially passed `gradient_checkpointing_kwargs` to `model.activation_checkpointing_enable(...)` in `h_jepa/models/encoders/hf_vit.py`, raising `TypeError`. Fixed to `activation_checkpointing_kwargs={"use_reentrant": False}` (keeping `gradient_checkpointing_kwargs` on the fallback branch).
+- **Eager `h5py` / `matplotlib` top-level imports in diagnostic scripts:** Blocked running unit-level verification of `probe_latents.py` and `viz_socajepa.py` in minimal CPU venvs without `h5py`. Converted to lazy imports inside HDF5/plotting functions.
+- **Missing `HJEPA_HOME` fallbacks in upstream eval/probing YAMLs:** Upstream `h_jepa/config/{eval,probing}/*.yaml` used `${oc.env:HJEPA_HOME}` without a default, crashing Hydra composition if unset. Added `${oc.env:HJEPA_HOME,${oc.env:HOME}/.stable_worldmodel}` across all 12 files.
+
+### Initial Findings (CPU Verification & Profiling)
+- **Unit tests (`h_jepa/tests/test_socajepa.py`):** **17 / 17 passed**, confirming pixel-to-quadrant alignment, FP32 SR-RoPE autocast safety, exact token counts (`97 / 89 / 65`) on `224×224` & `64×64`, eval determinism, Stage-0 Gate #2 dual gradient flow (H3 STE alone + H1/H2 IDM with stop-grad + exact zero WM grad in `IDM-Only`), `sparse_level1_encode` temporal alignment, AntMaze `FusionEncoder` E2E backward, gradient checkpointing parity, SADL `N/O/D/C` classification, and composition of all 27 Hydra YAMLs.
+- **Measured Level-1 GFLOPs & Step Speed (`bench_vram_speed.py`, CPU `batch_size=2`):**
+  - `fourroom_hjepa_l2` (`Uniform-256`): `16.48M` params · `3.395 GFLOPs` · `3418.7 ms/step`
+  - `fourroom_hjepa_l2_soca96` (`socaJEPA-96`): `16.83M` params (`+2.1%`) · **`1.231 GFLOPs` (`2.76×` lower)** · **`1550.4 ms/step` (`2.21×` faster)**
+  - `fourroom_hjepa_l2_uniform64` (`Uniform-64`): `16.44M` params · `0.745 GFLOPs` · `924.1 ms/step`
+
+---
+
+## 2026-12-11 to 2026-12-12 — Spec Refinement & Budget Optimization (`spec.md` v2 → v4)
+
+### Design Decisions & Rationale
+1. **Seeds `{42, 43, 44}` (not `{0, 42, 3072}`):** Verified directly in `H-JEPA/docs/RESULTS.md` and `train_all.sh` that official H-JEPA trains and evaluates on seeds `42, 43, 44` with paired planner seed = model seed (`3072` was from SADL / AntMaze data generation).
+2. **Uniform `H-JEPA L2` Across All 4 Benchmarks:** Prior `foveaJEPA` counterfactual diagnostics proved the **Sharp-Wall Paradox** at `L=1` (`20%` vs `46%` under flat `H=23` GD because sharper hard walls create a non-convex basin, unlocked to `92.0%` at `L=2`). Standardizing all 4 tasks to `H-JEPA L2` avoids the L1 paradox, saves `~1.6×` VRAM/time over `L=3`, and gives exact 1-to-1 parity against official Figure-6 `H-JEPA 2` checkpoints (`81.3%`, `45.3%`, `47.3%`, `39.3%`).
+3. **Vanilla `BatchNorm1d(2048)` + `SIGReg` (Deferred `LayerNorm` + `SADL` Training):** Keeping upstream `BatchNorm1d` + `SIGReg` lets all **12 official `Uniform-256` checkpoints** be downloaded from `jepa-world-models/h-jepa` (**0 `Uniform-256` training runs**), while still logging read-only SADL health metrics (`erank(H)`, `erank(Z)`, `f_H`, `N/O/D/C`) at zero training cost.
+4. **Solo-MSc 19-Run Budget (Cut from 58 → 19 Runs):** Kept full 3-seed error bars (`42, 43, 44`) for `socaJEPA-96` vs. downloaded `Uniform-256` across all 4 benchmarks (12 runs), seed-42 `Uniform-64` & `Random-Split-96` controls on FourRoom + Push-T (4 runs), and 3 surgical single-env ablations (`QuadTree-A 88` & `STE-Only` on FourRoom; `IDM-Only` on Push-T). Locked **Kaggle `T4 x2`** for FourRoom (7 runs) and **Colab `L4`** (`bf16-mixed`, native `batch_size=128`) for Push-T, Cube, and AntMaze (12 runs).
+5. **FourRoom OOD Split:** Carried over `foveaJEPA`'s OOD lesson — separate `blue d=0..5` clutter-count scaling from multi-color `d=3, d=5` to catch any single-channel Red shortcut in single-frame `g_phi`.
 
 ---
 
 ## Stage-0 Go/No-Go Gate Checklist (FourRoom `L2`, Kaggle `T4 x2`, Seed `42`)
 
-- [ ] **Gate 1 — Efficiency Win:** `socaJEPA-96` lower peak VRAM & faster ms/step than `Uniform-256` at matched batch size on `T4` *(CPU GFLOPs verified: `1.231` vs `3.395` GFLOPs = `2.76×` reduction)*.
-- [ ] **Gate 2 — Dual Gradient Flow:** Both H1/H2 (`IDM -> KL`) and H3 (`STE`, checked with `lambda_gaze=0`) non-zero & finite.
+- [ ] **Gate 1 — Efficiency Win:** `socaJEPA-96` lower peak VRAM & faster ms/step than `Uniform-256` at matched batch size on `T4` *(CPU verified: `1.231` vs `3.395` GFLOPs = `2.76×` lower)*.
+- [ ] **Gate 2 — Dual Gradient Flow:** Both H1/H2 (`IDM -> KL`) and H3 (`STE`, checked with `lambda_gaze=0`) non-zero & finite *(unit-tested on CPU)*.
 - [ ] **Gate 3 — Healthy Latents:** Read-only SADL `status == N` (`f_H >= 0.5`, high `erank(H)`, zero collapse).
 - [ ] **Gate 4 — Emergent Lock-On:** Agent cell recall `> 62.5%` on live `o_t` and single-frame `o_goal`.
 - [ ] **Gate 5 — Planning Integrity:** Beats `Uniform-64` & `Random-Split-96`, competitive with downloaded `Uniform-256` (`81.3 ± 6.7%`).

@@ -58,6 +58,13 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
 
     output = self.model.encode_hierarchical(batch)
 
+    # Free raw pixel tensors immediately after encoding so they cannot linger on GPU
+    # through Level-2 prediction, backward(), or Trainer step outputs.
+    for container in (batch, output):
+        for k in list(container.keys()):
+            if k == "pixels" or k.startswith("pixels_level"):
+                container.pop(k, None)
+
     total_loss = None
     for level in range(1, int(cfg.num_levels) + 1):
         level_suffix = f"_level{level}"

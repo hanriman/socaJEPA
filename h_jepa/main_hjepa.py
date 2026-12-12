@@ -153,17 +153,20 @@ def _normalize_uint8_images_on_device(batch):
         view_shape[-3] = 3
         mean = value.new_tensor(IMAGENET_MEAN, dtype=torch.float32).view(*view_shape)
         std = value.new_tensor(IMAGENET_STD, dtype=torch.float32).view(*view_shape)
-        batch[key] = value.float().div(255.0).sub(mean).div(std)
+        batch[key] = value.float().div_(255.0).sub_(mean).div_(std)
 
 
 def _hjepa_training_forward(self, batch, stage, cfg):
-    return hjepa_forward(
+    out = hjepa_forward(
         self,
         batch,
         stage,
         cfg,
         normalize_batch=_normalize_uint8_images_on_device,
     )
+    # Return only the scalar loss so stable_pretraining/Lightning never retain
+    # intermediate feature maps or step tensors across iterations.
+    return {"loss": out["loss"]}
 
 
 @hydra.main(version_base=None, config_path="config/train", config_name=None)

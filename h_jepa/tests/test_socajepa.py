@@ -555,6 +555,25 @@ def test_spawn_dataloader_pickles_column_normalizers():
     assert batches[0]["action"].shape == (4, 2)
 
 
+def test_hjepa_forward_drops_raw_pixels_after_encoding():
+    """hjepa_forward must drop raw pixel tensors from batch & output to avoid step VRAM retention."""
+    from scripts.bench_vram_speed import _make_synthetic_batch
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(config_name="ant_hjepa_l2_soca96")
+    wm, losses = create_world_model(cfg)
+    mod = SimpleNamespace(model=wm, global_step=1, log_dict=lambda *a, **kw: None, **losses)
+    batch = _make_synthetic_batch(cfg, batch_size=2, device=torch.device("cpu"))
+    assert "pixels_level1" in batch
+    out = hjepa_forward(mod, batch, "train", cfg, normalize_batch=lambda b: None)
+    assert "pixels_level1" not in batch
+    assert "pixels_level1" not in out
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+
+
 
 
 

@@ -4,6 +4,20 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-12 — Fix Kaggle `T4` Step-87 `OutOfMemoryError` (`14.06 GiB` Cross-Step Tensor Retention)
+
+### Root Cause
+- FourRoom mini smoke test (`fourroom_hjepa_l2_soca96`, `bs=64/GPU`, `16-mixed`) hit `CUDA out of memory` at `step 87/713` with **`14.06 GiB` active allocated** (only `218 MiB` unallocated reserved), even though a single step only requires `~5.4–6.7 GB`.
+- `hjepa_forward` ([hjepa_utils.py](../h_jepa/hjepa_utils.py)) left raw `float32` `pixels_level1` in both `batch` (`~270 MB`) and `output` (`~154 MB`), and `_hjepa_training_forward` ([main_hjepa.py](../h_jepa/main_hjepa.py)) returned the full `output` dict (raw pixels, `embed_*`, `pre_proj_1`, `scout_feats_1`, `gaze_logits_1`, and intermediate tensors) to `stable_pretraining` / Lightning. Any Python reference cycle holding `state` or `batch` across steps escaped gen-2 GC (which tracks Python object count rather than CUDA bytes) and accumulated `>8 GB` of dead GPU tensors before step 87.
+
+### Fixes Implemented
+1. **Drop raw pixels immediately after encoding ([hjepa_utils.py](../h_jepa/hjepa_utils.py)):** Popped `"pixels"` and `"pixels_level*"` from both `batch` and `output` right after `self.model.encode_hierarchical(batch)`.
+2. **In-place pixel normalization & minimal step return ([main_hjepa.py](../h_jepa/main_hjepa.py)):** Switched `_normalize_uint8_images_on_device` to in-place `.div_(255.0).sub_(mean).div_(std)` and changed `_hjepa_training_forward` to return only `{"loss": out["loss"]}` (metrics are already logged via `self.log_dict`).
+3. **Periodic cyclic GC ([callbacks.py](../h_jepa/models/socajepa/callbacks.py)):** Added `gc.collect()` every 25 steps on CUDA devices inside `GpuVramAndThroughputCallback.on_train_batch_end`.
+4. **Unit test ([test_socajepa.py](../h_jepa/tests/test_socajepa.py)):** Added `test_hjepa_forward_drops_raw_pixels_after_encoding` (AST-validated locally; full `pytest` + Kaggle `T4 x2` verification pending in `.venv`).
+
+---
+
 ## 2026-12-12 — Fix Kaggle `stdout` Pipe Deadlock (`run_cmd`) & H1 64-Way Softmax Dilution Barrier
 
 ### Root Causes Found

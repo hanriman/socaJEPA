@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import time
 from pathlib import Path
@@ -48,6 +49,9 @@ class GpuVramAndThroughputCallback(_CallbackBase):
             self._step_times_ms.append(step_ms)
         else:
             step_ms = 0.0
+
+        if batch_idx > 0 and batch_idx % 25 == 0 and self._is_cuda_device(pl_module.device):
+            gc.collect()
 
         if batch_idx % self.log_every_n_steps != 0:
             return

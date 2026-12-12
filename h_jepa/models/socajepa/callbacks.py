@@ -29,10 +29,14 @@ class GpuVramAndThroughputCallback(_CallbackBase):
         self._step_times_ms: list[float] = []
         self._epoch_records: list[dict] = []
 
+    @staticmethod
+    def _is_cuda_device(device) -> bool:
+        return torch.cuda.is_available() and torch.device(device).type == "cuda"
+
     def on_train_epoch_start(self, trainer, pl_module):
         self._epoch_t0 = time.perf_counter()
         self._step_times_ms = []
-        if torch.cuda.is_available():
+        if self._is_cuda_device(pl_module.device):
             torch.cuda.reset_peak_memory_stats(pl_module.device)
 
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
@@ -49,7 +53,7 @@ class GpuVramAndThroughputCallback(_CallbackBase):
             return
 
         metrics = {"train/sys/step_ms": step_ms}
-        if torch.cuda.is_available():
+        if self._is_cuda_device(pl_module.device):
             dev = pl_module.device
             gb = float(1024**3)
             metrics["train/sys/vram_alloc_gb"] = torch.cuda.memory_allocated(dev) / gb
@@ -62,7 +66,7 @@ class GpuVramAndThroughputCallback(_CallbackBase):
         times = sorted(self._step_times_ms)
         median_ms = times[len(times) // 2] if times else 0.0
         mean_ms = (sum(times) / len(times)) if times else 0.0
-        if torch.cuda.is_available():
+        if self._is_cuda_device(pl_module.device):
             dev = pl_module.device
             gb = float(1024**3)
             peak_alloc_gb = torch.cuda.max_memory_allocated(dev) / gb

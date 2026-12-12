@@ -4,6 +4,34 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-12 — FourRoom Mini Smoke Test Results (`fourroom_hjepa_l2_soca96`, Seed 42, Kaggle `T4 x2`)
+
+### 1. Gate #1 — Matched-Batch T4 Efficiency Profile (`bs=64`, `fp16`, `grad_ckpt=false`)
+| Config | Params | L1 GFLOPs | Median Step | Peak Alloc | Peak Reserved |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `fourroom_hjepa_l2` (Uniform-256) | 16.48M | 3.395 | 600.6 ms | 9.88 GB | 10.13 GB |
+| **`fourroom_hjepa_l2_soca96` (Ours)** | **16.83M** | **1.231 (`2.76×` lower)** | **394.5 ms (`1.52×` faster)** | **6.72 GB (`-32%`)** | **7.10 GB (`-30%`)** |
+| `fourroom_hjepa_l2_qta88` | 16.83M | 1.132 | 372.5 ms | 7.67 GB | 8.00 GB |
+| `fourroom_hjepa_l2_uniform64` | 16.44M | 0.745 | 262.3 ms | 6.23 GB | 6.56 GB |
+
+### 2. DDP Mini Training Run (`100k` transitions, `1` epoch = `713` steps, `T4 x2`, `bs=64/GPU`, `16-mixed`)
+- **Peak VRAM:** `5.39 GB` alloc / `5.70 GB` reserved per T4 (huge headroom, no grad checkpointing needed).
+- **Throughput:** `451.9s` (`7.53 min`) epoch time, `569.7 ms/step` median (`578.9 ms/step` mean).
+- **Projected full 7-epoch FourRoom run (`1M` transitions):** ~`75 min/epoch` → ~`8.8 hr` total (fits in 1 Kaggle 12h session with `RESUME_EVERY_N_STEPS=2000` safety!).
+
+### 3. Diagnostics & Key Warning Signs (DO NOT Blindly Launch 7-Epoch Run Yet!)
+- **5-task closed-loop planning (`eval_smoke`):** `0.0%` (`0/5`, `377.5s`). Expected to be weak after 1 mini epoch, **but** X-ray + overlays reveal two real issues:
+- **X-Ray (`2,430` val frames, `30` episodes):**
+  - SADL Health: **`status = "D"`** — `erank(H) = 11.86`, **`f_H = 0.0029`**, **`cos_H = 0.9971`** (pre-projector `H` nearly constant!), `erank(Z) = 14.77`, `cos_Z = 0.3224`.
+  - Linear Probe $R^2$: `xy_pre = -0.0721`, `xy_post = -0.0229`, `distractor0_xy_pre = +0.0325`, `distractor0_xy_post = +0.1467`.
+  - Gaze Recall: `agent_recall_live_exact = 17.3%` (chance `12.5%`), `agent_recall_live_r1 = 67.7%`, `agent_recall_goal_exact = 26.7%`, `agent_recall_goal_r1 = 70.0%`, `distractor_split_rate = 2.3%`.
+  - H3 STE grad norm: `5.33e-5` (non-zero, very small).
+- **Visual Diagnosis (`*_splits.png`):** All 8 red split boxes are **locked onto the static black walls/closed doors** and are **identical between `live o_t` and `goal o_goal`** — they are NOT tracking the red agent or blue distractor!
+  - **Root cause hypothesis (H1/H2 shortcut):** `CoarseAttentionIDM` currently feeds raw `[f_t, f_{t+1}]` into `score_mlp` without an explicit temporal-change cue `f_{t+1} - f_t`, and `TinyCoarseScout`'s 2 global self-attention blocks can broadcast the agent position into static high-contrast wall tokens. So `score_mlp` easily locks onto static walls/closed doors (which change norm per episode) rather than the moving agent.
+  - **Root cause hypothesis (`status="D"` / `cos_H=0.997`):** 713 steps at `lr=5e-5` with `BatchNorm1d` + MLP projector may simply be too early for `SocaViT-Tiny` from scratch — we should verify whether `f_H` rises and `xy R^2` climbs cleanly over 2–3 epochs on a small subset **before** committing 8.8 hours.
+
+---
+
 ## 2026-12-12 — Inline Visual Dashboards Across All 8 Kaggle & Colab Notebooks
 
 ### What Was Added

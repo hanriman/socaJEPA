@@ -381,4 +381,101 @@ def test_all_soca_configs_ddp_zero_unused_params(config_name):
     assert not non_finite, f"{config_name} has non-finite grads: {non_finite[:10]}"
 
 
+def test_plot_notebook_summary_renders_all_dashboards(tmp_path):
+    pytest.importorskip("matplotlib")
+    import json
+    from scripts.plot_notebook_summary import (
+        plot_ood_distractor_curve,
+        plot_profile_bar,
+        plot_train_dashboard,
+        plot_xray_and_eval,
+    )
+
+    # 1. Profile bar chart
+    prof_path = tmp_path / "profile.json"
+    prof_path.write_text(
+        json.dumps(
+            [
+                {
+                    "config": "fourroom_hjepa_l2",
+                    "device": "Tesla T4",
+                    "amp": "fp16",
+                    "batch_size": 64,
+                    "l1_encoder_gflops": 3.4,
+                    "median_ms": 620.0,
+                    "p10_ms": 600.0,
+                    "p90_ms": 650.0,
+                    "peak_alloc_gb": 11.2,
+                    "peak_reserved_gb": 13.4,
+                },
+                {
+                    "config": "fourroom_hjepa_l2_soca96",
+                    "device": "Tesla T4",
+                    "amp": "fp16",
+                    "batch_size": 64,
+                    "l1_encoder_gflops": 1.23,
+                    "median_ms": 280.0,
+                    "p10_ms": 270.0,
+                    "p90_ms": 295.0,
+                    "peak_alloc_gb": 5.4,
+                    "peak_reserved_gb": 6.8,
+                },
+            ]
+        )
+    )
+    out_prof = plot_profile_bar(prof_path, tmp_path / "out_prof.png")
+    assert out_prof is not None and out_prof.stat().st_size > 1000
+
+    # 2. Training dashboard (CSVLogger metrics.csv + train_efficiency.json)
+    run_dir = tmp_path / "fourroom_hjepa_l2_soca96" / "seed42"
+    csv_dir = run_dir / "lightning_logs" / "version_0"
+    csv_dir.mkdir(parents=True)
+    (csv_dir / "metrics.csv").write_text(
+        "step,epoch,train/loss,train/loss_level1,train/loss_level2,train/coarse_idm_loss_level1,"
+        "train/gaze_kl_loss_level1,train/gaze_entropy_level1,train/soca/gaze_head_grad_norm,"
+        "train/health/erank_h,train/health/erank_z,train/health/f_h,"
+        "train/sys/vram_alloc_gb,train/sys/vram_peak_alloc_gb,train/sys/vram_peak_reserved_gb,train/sys/step_ms\n"
+        "0,0,1.2,0.8,0.4,0.3,0.1,3.9,0.02,45.0,42.0,0.82,4.1,5.2,6.4,280.0\n"
+        "50,0,0.9,0.6,0.3,0.2,0.08,3.1,0.03,52.0,49.0,0.88,4.2,5.3,6.5,275.0\n"
+    )
+    (run_dir / "train_efficiency.json").write_text(
+        json.dumps({"device": "Tesla T4", "max_peak_alloc_gb": 5.3, "max_peak_reserved_gb": 6.5, "epochs": []})
+    )
+    out_dash = plot_train_dashboard(run_dir, tmp_path / "out_dash.png")
+    assert out_dash is not None and out_dash.stat().st_size > 1000
+
+    # 3. X-Ray & eval chart
+    xray_path = tmp_path / "xray.json"
+    xray_path.write_text(
+        json.dumps(
+            {
+                "health": {"erank_h": 55.2, "erank_z": 51.0, "f_h": 0.91, "status": "Normal"},
+                "probe_r2": {"xy_pre": 0.92, "xy_post": 0.89, "distractor0_xy_pre": 0.45, "distractor0_xy_post": 0.40},
+                "gaze": {
+                    "agent_recall_live_exact": 0.72,
+                    "agent_recall_live_r1": 0.94,
+                    "agent_recall_goal_exact": 0.68,
+                    "agent_recall_goal_r1": 0.91,
+                    "distractor_split_rate": 0.08,
+                },
+                "h3_ste_grad_norm": 1.23e-2,
+            }
+        )
+    )
+    eval_dir = run_dir / "eval_l2"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "metrics.yaml").write_text("success_rate: 80.0\nevaluation_time: 120.5\n")
+    out_xray = plot_xray_and_eval(xray_path, eval_dir, tmp_path / "out_xray.png")
+    assert out_xray is not None and out_xray.stat().st_size > 1000
+
+    # 4. OOD distractor curve
+    for d, sr in ((1, 82.0), (3, 76.0), (5, 70.0)):
+        d_dir = run_dir / f"eval_ood_d{d}"
+        d_dir.mkdir(parents=True)
+        (d_dir / "metrics.yaml").write_text(f"success_rate: {sr}\n")
+    out_ood = plot_ood_distractor_curve(run_dir, tmp_path / "out_ood.png")
+    assert out_ood is not None and out_ood.stat().st_size > 1000
+
+
+
 

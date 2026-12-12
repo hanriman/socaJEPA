@@ -4,6 +4,19 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-12 — Inline Visual Dashboards Across All 8 Kaggle & Colab Notebooks
+
+### What Was Added
+- Created [h_jepa/scripts/plot_notebook_summary.py](../h_jepa/scripts/plot_notebook_summary.py) to render crisp PNG figures into `OUTPUT_DIR` (archived in Kaggle `.zip` / Colab Google Drive) and display them inline in Jupyter via `IPython.display.Image`:
+  1. **Efficiency Profile Bar Chart (`*_profile_bar.png`):** Peak VRAM (Alloc & Reserved, GB), median step latency (ms/step with p10–p90 bars), and Level-1 encoder GFLOPs across configs.
+  2. **2×2 Training Dashboard (`*_train_dashboard.png`):** World-model losses, socaJEPA H1/H2 IDM/Gaze dynamics + `||grad gaze_head||`, read-only SADL health (`erank(H)`, `erank(Z)`, `f_H`), and GPU VRAM + `step_ms` from Lightning's `metrics.csv` + `train_efficiency.json`.
+  3. **X-Ray & Planning Chart (`*_xray_eval.png`):** Pre-proj $H$ vs. Post-proj $Z_1$ GroupKFold-5 Ridge $R^2$, Gaze Entity Recall vs. Distractor Split Rate (with 62.5% Gate #4 target & 12.5% random-chance baselines), plus Planning SR%, SADL status, and H3 STE grad norm header.
+  4. **QuadTree Split Overlays (`*_splits.png`):** Displayed inline directly below the charts (`8×8` coarse grid + highlighted `2×2` fine-split cells on live `o_t` and goal `o_goal`).
+  5. **Zero-Shot OOD Distractor Curve (`*_ood_curve.png`):** Planning SR% vs. active distractor count $d$ in `fourroom_soca_ood_eval.ipynb`.
+- Wired inline visuals into all 8 notebooks (AST-validated) and added `test_plot_notebook_summary_renders_all_dashboards` (`31` total unit tests).
+
+---
+
 ## 2026-12-12 — First Kaggle `T4 x2` Smoke Run & Full End-to-End Script/Notebook Audit
 
 ### Empirical Milestone

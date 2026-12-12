@@ -385,7 +385,9 @@ def test_plot_notebook_summary_renders_all_dashboards(tmp_path):
     pytest.importorskip("matplotlib")
     import json
     from scripts.plot_notebook_summary import (
+        plot_diagnostics_detail,
         plot_ood_distractor_curve,
+        plot_planning_breakdown,
         plot_profile_bar,
         plot_train_dashboard,
         plot_xray_and_eval,
@@ -431,18 +433,24 @@ def test_plot_notebook_summary_renders_all_dashboards(tmp_path):
     csv_dir = run_dir / "lightning_logs" / "version_0"
     csv_dir.mkdir(parents=True)
     (csv_dir / "metrics.csv").write_text(
-        "step,epoch,train/loss,train/loss_level1,train/loss_level2,train/coarse_idm_loss_level1,"
-        "train/gaze_kl_loss_level1,train/gaze_entropy_level1,train/soca/gaze_head_grad_norm,"
-        "train/health/erank_h,train/health/erank_z,train/health/f_h,"
+        "step,epoch,model_opt/level1,model_opt/level2,model_opt/level1_soca_gaze,"
+        "train/loss,train/loss_level1,train/loss_level2,train/pred_loss_level1,train/pred_loss_level2,"
+        "train/sigreg_loss_level1,train/sigreg_loss_level2,train/coarse_idm_loss_level1,"
+        "train/gaze_kl_loss_level1,train/gaze_entropy_level1,train/idm_entropy_level1,train/idm_max_weight_level1,"
+        "train/soca/gaze_head_grad_norm,train/soca/scout_grad_norm,train/soca/coarse_idm_grad_norm,"
+        "train/health/erank_h,train/health/erank_z,train/health/f_h,train/health/cos_h,train/health/cos_z,"
+        "train/dim_std_loss_level1,train/dim_std_loss_level2,"
         "train/sys/vram_alloc_gb,train/sys/vram_peak_alloc_gb,train/sys/vram_peak_reserved_gb,train/sys/step_ms\n"
-        "0,0,1.2,0.8,0.4,0.3,0.1,3.9,0.02,45.0,42.0,0.82,4.1,5.2,6.4,280.0\n"
-        "50,0,0.9,0.6,0.3,0.2,0.08,3.1,0.03,52.0,49.0,0.88,4.2,5.3,6.5,275.0\n"
+        "0,0,5e-5,1e-5,1e-3,1.2,0.8,0.4,0.3,0.2,2.5,1.0,0.3,0.1,3.9,2.1,0.45,0.02,0.01,0.03,45.0,42.0,0.82,0.2,0.05,0.9,0.8,4.1,5.2,6.4,280.0\n"
+        "50,0,4.9e-5,9.8e-6,9.8e-4,0.9,0.6,0.3,0.2,0.15,1.8,0.7,0.2,0.08,3.1,1.4,0.68,0.03,0.02,0.04,52.0,49.0,0.88,0.15,0.02,0.95,0.9,4.2,5.3,6.5,275.0\n"
     )
     (run_dir / "train_efficiency.json").write_text(
         json.dumps({"device": "Tesla T4", "max_peak_alloc_gb": 5.3, "max_peak_reserved_gb": 6.5, "epochs": []})
     )
     out_dash = plot_train_dashboard(run_dir, tmp_path / "out_dash.png")
     assert out_dash is not None and out_dash.stat().st_size > 1000
+    out_det = plot_diagnostics_detail(run_dir, tmp_path / "out_det.png")
+    assert out_det is not None and out_det.stat().st_size > 1000
 
     # 3. X-Ray & eval chart
     xray_path = tmp_path / "xray.json"
@@ -464,9 +472,41 @@ def test_plot_notebook_summary_renders_all_dashboards(tmp_path):
     )
     eval_dir = run_dir / "eval_l2"
     eval_dir.mkdir(parents=True)
-    (eval_dir / "metrics.yaml").write_text("success_rate: 80.0\nevaluation_time: 120.5\n")
+    (eval_dir / "metrics.yaml").write_text(
+        "success_rate: 80.0\n"
+        "evaluation_time: 120.5\n"
+        "episode_successes:\n- true\n- false\n"
+        "steps_to_success:\n- 24\n- .nan\n"
+        "loaded_eval_original_lengths:\n- 76\n- 76\n"
+    )
+    (eval_dir / "planning_compute.json").write_text(
+        json.dumps([
+            {"level": 1, "horizon": 2, "wall_clock": 0.9},
+            {"level": 2, "horizon": 6, "wall_clock": 2.7},
+        ])
+    )
     out_xray = plot_xray_and_eval(xray_path, eval_dir, tmp_path / "out_xray.png")
     assert out_xray is not None and out_xray.stat().st_size > 1000
+    out_plan = plot_planning_breakdown(eval_dir, tmp_path / "out_plan.png")
+    assert out_plan is not None and out_plan.stat().st_size > 1000
+
+    # 5. 3-tier QuadTree overlay & heatmap helpers
+    import numpy as np
+    import matplotlib.pyplot as plt
+    from scripts.viz_socajepa import _default_heatmap_path, _draw_prob_heatmap, _draw_quadtree_overlay, _softmax_np
+
+    assert _default_heatmap_path(tmp_path / "stage0_splits.png").name == "stage0_gaze_heatmap.png"
+    assert _default_heatmap_path(tmp_path / "splits_s42.png").name == "splits_s42_gaze_heatmap.png"
+    fig, ax = plt.subplots(1, 2, figsize=(6, 3))
+    img = np.zeros((64, 64, 3), dtype=np.uint8)
+    logits = np.linspace(-1.0, 2.0, 64)
+    splits = np.argsort(-logits)[:8]
+    _draw_quadtree_overlay(ax[0], img, splits, "3-tier", gaze_logits=logits)
+    _draw_prob_heatmap(ax[1], img, _softmax_np(logits), "heatmap")
+    viz_out = tmp_path / "viz_check.png"
+    fig.savefig(viz_out)
+    plt.close(fig)
+    assert viz_out.stat().st_size > 1000
 
     # 4. OOD distractor curve
     for d, sr in ((1, 82.0), (3, 76.0), (5, 70.0)):
@@ -572,6 +612,32 @@ def test_hjepa_forward_drops_raw_pixels_after_encoding():
     assert "pixels_level1" not in out
     assert torch.isfinite(out["loss"])
     out["loss"].backward()
+
+
+def test_split_level1_soca_gaze_params_disjoint_and_complete():
+    """Level-1 param split must isolate scout/gaze_head/coarse_idm without dropping params."""
+    from hjepa_utils import split_level1_soca_gaze_params
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    for cfg_name, expect_gaze in (
+        ("fourroom_hjepa_l2_soca96", True),
+        ("ant_hjepa_l2_soca96", True),
+        ("fourroom_hjepa_l2_ste_only", True),
+        ("pusht_hjepa_l2_idm_only", True),
+        ("fourroom_hjepa_l2_uniform64", False),
+    ):
+        with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+            cfg = compose(config_name=cfg_name)
+        wm, _ = create_world_model(cfg)
+        l1 = wm.get_level(1)
+        wm_params, gaze_params = split_level1_soca_gaze_params(l1)
+        all_req = [p for p in l1.parameters() if p.requires_grad]
+        wm_ids = {id(p) for p in wm_params}
+        gaze_ids = {id(p) for p in gaze_params}
+        assert wm_ids.isdisjoint(gaze_ids)
+        assert len(wm_params) + len(gaze_params) == len(all_req)
+        assert (len(gaze_params) > 0) == expect_gaze
 
 
 

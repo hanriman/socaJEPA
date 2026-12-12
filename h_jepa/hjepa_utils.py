@@ -435,3 +435,40 @@ def create_world_model(cfg):
             losses[_sigreg_module_name("action", level)] = SIGReg()
 
     return world_model, losses
+
+
+def split_level1_soca_gaze_params(level1_module):
+    """Split Level-1 trainable parameters into (world_model_params, soca_gaze_params).
+
+    Isolating decoupled socaJEPA localization modules (``scout``, ``gaze_head``,
+    ``coarse_idm``) into their own optimizer param group prevents large ``SIGReg``
+    / ``L2`` world-model global gradient clipping from crushing H1/H2/H3 gradients
+    and allows a dedicated ``soca_gaze_lr``.
+    """
+    from models.socajepa import SocaViT
+
+    gaze_ids: set[int] = set()
+    for mod in level1_module.modules():
+        if isinstance(mod, SocaViT):
+            for sub in (mod.tokenizer.scout, mod.tokenizer.gaze_head):
+                if sub is not None:
+                    for p in sub.parameters():
+                        if p.requires_grad:
+                            gaze_ids.add(id(p))
+            break
+    coarse_idm = getattr(level1_module, "coarse_idm", None)
+    if coarse_idm is not None:
+        for p in coarse_idm.parameters():
+            if p.requires_grad:
+                gaze_ids.add(id(p))
+
+    wm_params = []
+    soca_gaze_params = []
+    for p in level1_module.parameters():
+        if not p.requires_grad:
+            continue
+        if id(p) in gaze_ids:
+            soca_gaze_params.append(p)
+        else:
+            wm_params.append(p)
+    return wm_params, soca_gaze_params

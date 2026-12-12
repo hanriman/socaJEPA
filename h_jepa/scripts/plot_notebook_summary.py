@@ -200,7 +200,18 @@ def plot_train_dashboard(run_dir: Path, out_path: Path) -> Path | None:
             (("fit/pred_loss_level1", "train/pred_loss_level1"), "L1 pred", "#60a5fa"),
         ],
     )
-    ax.set_title("World Model Training Losses")
+    for val_key, val_lbl, val_col in (
+        ("validate/loss_epoch", "val total", "#111827"),
+        ("validate/loss_level1_epoch", "val L1", "#2563eb"),
+    ):
+        found = _find_series(val_key)
+        if found is not None:
+            xs, ys = found
+            ax.plot(xs, ys, linestyle="--", marker="o", markersize=4, label=val_lbl, color=val_col, alpha=0.8)
+            ok = True
+    if ok:
+        ax.legend(frameon=False, fontsize=7.5, loc="best")
+    ax.set_title("World Model Training & Val Losses")
     ax.set_xlabel("Step")
     ax.set_ylabel("Loss")
     if not ok:
@@ -217,15 +228,25 @@ def plot_train_dashboard(run_dir: Path, out_path: Path) -> Path | None:
             (("fit/idm_entropy_level1", "train/idm_entropy_level1"), "IDM H(w)", "#d97706"),
         ],
     )
-    gaze_grad = _find_series("train/soca/gaze_head_grad_norm", "fit/soca/gaze_head_grad_norm")
-    if gaze_grad is not None:
-        ax2 = ax.twinx()
-        ax2.spines["top"].set_visible(False)
-        xs, ys = gaze_grad
-        ax2.plot(xs, ys, label="||grad gaze_head||", color="#0ea5e9", linestyle=":", linewidth=1.2)
-        ax2.set_ylabel("||grad||", color="#0ea5e9")
-        ax2.tick_params(axis="y", labelcolor="#0ea5e9")
-        ok_g = True
+    grad_specs = (
+        (("train/soca/gaze_head_grad_norm", "fit/soca/gaze_head_grad_norm"), "||g gaze||", "#0ea5e9", ":"),
+        (("train/soca/scout_grad_norm", "fit/soca/scout_grad_norm"), "||g scout||", "#6366f1", "-."),
+        (("train/soca/coarse_idm_grad_norm", "fit/soca/coarse_idm_grad_norm"), "||g cidm||", "#14b8a6", "--"),
+    )
+    ax2_g = None
+    for keys, lbl, col, ls in grad_specs:
+        found = _find_series(*keys)
+        if found is not None:
+            if ax2_g is None:
+                ax2_g = ax.twinx()
+                ax2_g.spines["top"].set_visible(False)
+            xs, ys = found
+            ax2_g.plot(xs, ys, label=lbl, color=col, linestyle=ls, linewidth=1.1, alpha=0.85)
+            ok_g = True
+    if ax2_g is not None:
+        ax2_g.set_ylabel("||grad||", color="#0ea5e9")
+        ax2_g.tick_params(axis="y", labelcolor="#0ea5e9")
+        ax2_g.legend(frameon=False, fontsize=7, loc="upper right")
     ax.set_title("socaJEPA Gaze & Coarse IDM Dynamics")
     ax.set_xlabel("Step")
     if not ok_g:
@@ -289,6 +310,219 @@ def plot_train_dashboard(run_dir: Path, out_path: Path) -> Path | None:
         ax.text(0.5, 0.5, "No VRAM/throughput series logged", ha="center", va="center", transform=ax.transAxes)
 
     fig.suptitle(f"Training Dashboard — {run_dir.parent.name}/{run_dir.name}", fontsize=11, fontweight="bold")
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_diagnostics_detail(run_dir: Path, out_path: Path) -> Path | None:
+    """Detailed 2x2 diagnostic figure: pred/SIGReg split, cosine/std, IDM focus gap, LRs."""
+    if not run_dir.is_dir():
+        return None
+    series = _read_lightning_metrics_csv(run_dir)
+    if not series:
+        return None
+
+    plt = _load_matplotlib()
+    fig, axes = plt.subplots(2, 2, figsize=(12.5, 7.6), dpi=150)
+
+    def _find_series(*keys: str):
+        for k in keys:
+            if k in series:
+                return series[k]
+        return None
+
+    def _plot_keys(ax, specs):
+        plotted = False
+        for key_spec, label, color in specs:
+            keys = (key_spec,) if isinstance(key_spec, str) else key_spec
+            found = _find_series(*keys)
+            if found is not None:
+                xs, ys = found
+                ax.plot(xs, ys, label=label, color=color, linewidth=1.4, alpha=0.9)
+                plotted = True
+        if plotted:
+            ax.legend(frameon=False, fontsize=7.5, loc="best")
+        return plotted
+
+    # (0, 0) Pred vs SIGReg decomposition
+    ax = axes[0, 0]
+    ok0 = _plot_keys(
+        ax,
+        [
+            (("fit/pred_loss_level1", "train/pred_loss_level1"), "L1 pred MSE", "#2563eb"),
+            (("fit/pred_loss_level2", "train/pred_loss_level2"), "L2 pred MSE", "#dc2626"),
+            (("fit/sigreg_loss_level1", "train/sigreg_loss_level1"), "L1 SIGReg", "#60a5fa"),
+            (("fit/sigreg_loss_level2", "train/sigreg_loss_level2"), "L2 SIGReg", "#f87171"),
+        ],
+    )
+    ax.set_title("Prediction MSE vs. SIGReg Loss Decomposition")
+    ax.set_xlabel("Step")
+    ax.set_ylabel("Loss")
+    if not ok0:
+        ax.text(0.5, 0.5, "No pred/SIGReg series", ha="center", va="center", transform=ax.transAxes)
+
+    # (0, 1) Representation cosine similarity & latent std
+    ax = axes[0, 1]
+    ok1 = _plot_keys(
+        ax,
+        [
+            (("fit/health/cos_h", "train/health/cos_h"), "cos(H) pre-proj", "#dc2626"),
+            (("fit/health/cos_z", "train/health/cos_z"), "cos(Z) post-proj", "#059669"),
+        ],
+    )
+    ax2_1 = None
+    for keys, lbl, col in (
+        (("fit/dim_std_loss_level1", "train/dim_std_loss_level1"), "std(Z1)", "#2563eb"),
+        (("fit/dim_std_loss_level2", "train/dim_std_loss_level2"), "std(Z2)", "#7c3aed"),
+    ):
+        found = _find_series(*keys)
+        if found is not None:
+            if ax2_1 is None:
+                ax2_1 = ax.twinx()
+                ax2_1.spines["top"].set_visible(False)
+            xs, ys = found
+            ax2_1.plot(xs, ys, linestyle="--", label=lbl, color=col, linewidth=1.2)
+            ok1 = True
+    if ax2_1 is not None:
+        ax2_1.set_ylabel("Latent Std", color="#2563eb")
+        ax2_1.tick_params(axis="y", labelcolor="#2563eb")
+        ax2_1.legend(frameon=False, fontsize=7.5, loc="center right")
+    ax.set_title("Off-Diag Cosine Similarity & Latent Std")
+    ax.set_xlabel("Step")
+    ax.set_ylabel("Mean Off-Diag Cosine")
+    if not ok1:
+        ax.text(0.5, 0.5, "No cosine/std series", ha="center", va="center", transform=ax.transAxes)
+
+    # (1, 0) IDM Peak Weight & Gaze-IDM Entropy Gap
+    ax = axes[1, 0]
+    ok2 = _plot_keys(
+        ax,
+        [
+            (("fit/idm_max_weight_level1", "train/idm_max_weight_level1"), "IDM max(w_t)", "#7c3aed"),
+        ],
+    )
+    gaze_h = _find_series("fit/gaze_entropy_level1", "train/gaze_entropy_level1")
+    idm_h = _find_series("fit/idm_entropy_level1", "train/idm_entropy_level1")
+    if gaze_h is not None and idm_h is not None:
+        idm_map = dict(zip(idm_h[0], idm_h[1]))
+        xs_gap, ys_gap = [], []
+        for x_val, y_val in zip(*gaze_h):
+            if x_val in idm_map:
+                xs_gap.append(x_val)
+                ys_gap.append(y_val - idm_map[x_val])
+        if xs_gap:
+            ax2_2 = ax.twinx()
+            ax2_2.spines["top"].set_visible(False)
+            ax2_2.plot(xs_gap, ys_gap, linestyle="--", color="#db2777", linewidth=1.3, label="H(q) - H(w)")
+            ax2_2.axhline(0.0, color="#db2777", linestyle=":", alpha=0.5)
+            ax2_2.set_ylabel("Entropy Gap H(q)-H(w)", color="#db2777")
+            ax2_2.tick_params(axis="y", labelcolor="#db2777")
+            ok2 = True
+    ax.set_title("H1 IDM Peak Weight & H2 Gaze–IDM Entropy Gap")
+    ax.set_xlabel("Step")
+    ax.set_ylabel("Max Cell Weight")
+    if not ok2:
+        ax.text(0.5, 0.5, "No IDM/Gaze series", ha="center", va="center", transform=ax.transAxes)
+
+    # (1, 1) Learning Rate Schedules
+    ax = axes[1, 1]
+    ok3 = _plot_keys(
+        ax,
+        [
+            ("model_opt/level1", "LR level1 (WM)", "#2563eb"),
+            ("model_opt/level2", "LR level2", "#dc2626"),
+            ("model_opt/level1_soca_gaze", "LR soca_gaze", "#059669"),
+        ],
+    )
+    if ok3:
+        ax.set_yscale("log")
+    else:
+        ax.text(0.5, 0.5, "No LR schedule logged", ha="center", va="center", transform=ax.transAxes)
+    ax.set_title("Optimizer Learning Rate Schedules")
+    ax.set_xlabel("Step")
+    ax.set_ylabel("Learning Rate (log)")
+
+    fig.suptitle(f"Detailed Diagnostics — {run_dir.parent.name}/{run_dir.name}", fontsize=11, fontweight="bold")
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_planning_breakdown(eval_dir: Path | None, out_path: Path) -> Path | None:
+    """Plot per-episode planning outcomes and Level-1/Level-2 planner latency."""
+    if eval_dir is None or not eval_dir.is_dir():
+        return None
+    metrics = _load_yaml_or_json(eval_dir / "metrics.yaml")
+    compute_path = eval_dir / "planning_compute.json"
+    compute = json.loads(compute_path.read_text()) if compute_path.is_file() else None
+    if metrics is None and not compute:
+        return None
+
+    plt = _load_matplotlib()
+    fig, axes = plt.subplots(1, 2, figsize=(12.2, 3.8), dpi=150)
+
+    # Panel 1: Per-episode pass/fail & steps-to-success
+    ax = axes[0]
+    ep_succ = (metrics or {}).get("episode_successes")
+    steps_to = (metrics or {}).get("steps_to_success")
+    orig_lens = (metrics or {}).get("loaded_eval_original_lengths")
+    if isinstance(ep_succ, list) and ep_succ:
+        n_ep = len(ep_succ)
+        xs = list(range(n_ep))
+        heights = []
+        colors = []
+        for idx, ok in enumerate(ep_succ):
+            s_val = None
+            if isinstance(steps_to, list) and idx < len(steps_to):
+                s_val = _to_float(steps_to[idx])
+            fallback = _to_float(orig_lens[idx]) if isinstance(orig_lens, list) and idx < len(orig_lens) else 1.0
+            heights.append(s_val if s_val is not None else (fallback or 1.0))
+            colors.append("#10b981" if ok else "#ef4444")
+        bars = ax.bar(xs, heights, color=colors, alpha=0.88)
+        for bar, ok in zip(bars, ep_succ):
+            lbl = "OK" if ok else "FAIL"
+            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height(), lbl, ha="center", va="bottom", fontsize=7.5)
+        sr = float(metrics.get("success_rate", 0.0))
+        ax.set_title(f"Per-Task Planning Outcomes (SR={sr:.1f}%, n={n_ep})")
+        ax.set_xlabel("Eval Task Index")
+        ax.set_ylabel("Steps (to success or episode length)")
+        if n_ep <= 25:
+            ax.set_xticks(xs)
+    else:
+        ax.text(0.5, 0.5, "No per-task outcomes found", ha="center", va="center", transform=ax.transAxes)
+        ax.set_title("Per-Task Planning Outcomes")
+
+    # Panel 2: Level-1 vs Level-2 planner latency by horizon
+    ax = axes[1]
+    if isinstance(compute, list) and compute:
+        by_lvl: dict[int, list[tuple[int, float]]] = {}
+        for rec in compute:
+            lvl = int(rec.get("level", 1))
+            hor = int(rec.get("horizon", 1))
+            wc = float(rec.get("wall_clock", 0.0))
+            by_lvl.setdefault(lvl, []).append((hor, wc))
+        for lvl, pairs in sorted(by_lvl.items()):
+            by_h: dict[int, list[float]] = {}
+            for h, wc in pairs:
+                by_h.setdefault(h, []).append(wc)
+            hs = sorted(by_h.keys())
+            means = [sum(by_h[h]) / len(by_h[h]) for h in hs]
+            col = "#2563eb" if lvl == 1 else "#d97706"
+            ax.plot(hs, means, marker="o", linewidth=1.6, label=f"Level {lvl} (n={len(pairs)} calls)", color=col)
+        ax.set_title("Planner Solver Latency by Horizon")
+        ax.set_xlabel("Planning Horizon")
+        ax.set_ylabel("Mean Wall-Clock / Call (s)")
+        ax.legend(frameon=False, fontsize=8)
+    else:
+        ax.text(0.5, 0.5, "No planning_compute.json found", ha="center", va="center", transform=ax.transAxes)
+        ax.set_title("Planner Solver Latency by Horizon")
+
+    fig.suptitle("Closed-Loop Planning Breakdown", fontsize=10.5, fontweight="bold")
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, bbox_inches="tight")
@@ -431,10 +665,17 @@ def main():
         p = plot_train_dashboard(args.run_dir, args.out_dir / f"{args.prefix}_train_dashboard.png")
         if p is not None:
             generated.append(p)
+        p_det = plot_diagnostics_detail(args.run_dir, args.out_dir / f"{args.prefix}_diagnostics_detail.png")
+        if p_det is not None:
+            generated.append(p_det)
     if args.xray_json is not None or args.eval_dir is not None:
         p = plot_xray_and_eval(args.xray_json, args.eval_dir, args.out_dir / f"{args.prefix}_xray_eval.png")
         if p is not None:
             generated.append(p)
+    if args.eval_dir is not None:
+        p_plan = plot_planning_breakdown(args.eval_dir, args.out_dir / f"{args.prefix}_planning_breakdown.png")
+        if p_plan is not None:
+            generated.append(p_plan)
     if args.ood_root is not None:
         p = plot_ood_distractor_curve(args.ood_root, args.out_dir / f"{args.prefix}_ood_curve.png")
         if p is not None:

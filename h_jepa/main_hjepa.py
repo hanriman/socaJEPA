@@ -14,7 +14,7 @@ from loguru import logger as logging
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
-from hjepa_utils import create_world_model, hjepa_forward
+from hjepa_utils import create_world_model, hjepa_forward, split_level1_soca_gaze_params
 from models.socajepa.callbacks import GpuVramAndThroughputCallback, SocaGazeGradNormCallback
 from utils import (
     ModelObjectCallBack,
@@ -42,7 +42,9 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 
 class GradClipModule(spt.Module):
     def clip_gradients(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
-        if not self._train_cfg.get("grad_clip_per_level", False):
+        has_soca_gaze = any(g.get("name") == "level1_soca_gaze" for g in optimizer.param_groups)
+        per_level = bool(self._train_cfg.get("grad_clip_per_level", False))
+        if not per_level and not has_soca_gaze:
             return super().clip_gradients(optimizer, gradient_clip_val, gradient_clip_algorithm)
         if gradient_clip_val is None or float(gradient_clip_val) <= 0:
             return
@@ -61,11 +63,34 @@ class GradClipModule(spt.Module):
             except RuntimeError as exc:
                 if "already been called" not in str(exc):
                     raise
-        # grad_clip_per_level: each param group (level{N}) gets its own norm budget.
-        for group in optimizer.param_groups:
-            params = [p for p in group["params"] if p.grad is not None]
-            if params:
-                torch.nn.utils.clip_grad_norm_(params, float(gradient_clip_val))
+        clip_val = float(gradient_clip_val)
+        if per_level:
+            # grad_clip_per_level: each param group gets its own norm budget.
+            for group in optimizer.param_groups:
+                params = [p for p in group["params"] if p.grad is not None]
+                if params:
+                    torch.nn.utils.clip_grad_norm_(params, clip_val)
+        else:
+            # Keep world-model clipping identical to upstream H-JEPA while isolating
+            # soca_gaze (scout/gaze_head/coarse_idm) from SIGReg/L2 global clip scaling.
+            wm_params = [
+                p
+                for g in optimizer.param_groups
+                if g.get("name") != "level1_soca_gaze"
+                for p in g["params"]
+                if p.grad is not None
+            ]
+            if wm_params:
+                torch.nn.utils.clip_grad_norm_(wm_params, clip_val)
+            gaze_params = [
+                p
+                for g in optimizer.param_groups
+                if g.get("name") == "level1_soca_gaze"
+                for p in g["params"]
+                if p.grad is not None
+            ]
+            if gaze_params:
+                torch.nn.utils.clip_grad_norm_(gaze_params, clip_val)
 
 
 class ResumableManager(spt.Manager):
@@ -105,16 +130,35 @@ def _build_hjepa_optimizer_factory(model, cfg):
     def optimizer_factory(params):
         param_groups = []
         for level in range(1, int(cfg.num_levels) + 1):
-            level_params = [
-                param for param in model.get_level(level).parameters() if param.requires_grad
-            ]
-            param_groups.append(
-                {
-                    "params": level_params,
-                    "lr": cfg[f"level{level}"].lr,
-                    "name": f"level{level}",
-                }
-            )
+            level_mod = model.get_level(level)
+            if level == 1:
+                wm_params, soca_gaze_params = split_level1_soca_gaze_params(level_mod)
+                param_groups.append(
+                    {
+                        "params": wm_params,
+                        "lr": cfg.level1.lr,
+                        "name": "level1",
+                    }
+                )
+                if soca_gaze_params:
+                    param_groups.append(
+                        {
+                            "params": soca_gaze_params,
+                            "lr": float(cfg.level1.get("soca_gaze_lr", 1.0e-3)),
+                            "name": "level1_soca_gaze",
+                        }
+                    )
+            else:
+                level_params = [
+                    param for param in level_mod.parameters() if param.requires_grad
+                ]
+                param_groups.append(
+                    {
+                        "params": level_params,
+                        "lr": cfg[f"level{level}"].lr,
+                        "name": f"level{level}",
+                    }
+                )
 
         rows = [
             (group["name"], group["lr"], len(group["params"]))

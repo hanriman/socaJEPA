@@ -6,6 +6,7 @@ defaults:
 output_model_name: cube_hjepa_l2_soca96
 
 level1:
+  soca_gaze_lr: 1.0e-3
   encoder:
     type: socajepa
     scale: ${encoder_scale}

@@ -4,6 +4,31 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-12 — 3-Epoch FourRoom Mini Smoke Test (`5.03 GB` Flat VRAM) & Decoupled `soca_gaze` Param Group / Clipping Fix
+
+### Empirical Results (`outputs/kaggle/fourroom/socaJEPA_test_fourroom_mini_fourroom_hjepa_l2_soca96_s42_20261212_153251`)
+1. **VRAM Leak Fixed (`5.03 GB` Flat Across All 3 Epochs / 2,139 Steps):**
+   - `train_efficiency.json`: Epoch 0 `4.955 GB`, Epoch 1 `5.026 GB`, Epoch 2 `4.955 GB` (`peak_reserved = 5.354 GB`), `median_step_ms = 758.9–767.7 ms`, zero OOMs.
+   - Matched-batch T4 `fp16` profile (`bs=64`): `socaJEPA-96` (`4.663 GB`, `400.5 ms/step`, `1.231 GFLOPs`) vs. `Uniform-256` (`9.589 GB`, `609.3 ms/step`, `3.395 GFLOPs`) — **`-51.4%` peak VRAM, `1.52×` faster, `2.76×` fewer L1 GFLOPs**.
+2. **H1 `CoarseAttentionIDM` Focused, But Global `clip_grad_norm_` Crushed `gaze_head` & `scout` (`5.5e-7`):**
+   - `idm_entropy_level1` dropped to **`1.17–1.24`** (`idm_max_weight_level1 = 0.69–0.71`), proving the `rel_motion` prior cleanly locks `w_t^IDM` onto the moving agent.
+   - **However**, `gaze_entropy_level1` stayed stuck at **`4.1586 → 4.1581 ≈ ln(64)`**, `gaze_kl_loss` stayed at `2.89 → 2.91`, `coarse_idm_loss` stayed at `0.94 → 0.99`, `splits.png` remained locked on static walls, and `train/soca/gaze_head_grad_norm` was **`5.47e-7`** (`scout_grad_norm = 2.25e-7`) even though `h3_ste_grad_norm` alone (unclipped in `probe_latents.py`) was `7.14e-5`.
+   - **Root cause:** `scout`, `gaze_head`, and `coarse_idm` shared the `level1` param group (`lr = 5e-5`) and global `clip_grad_norm_(all_params, 1.0)`. Large `SIGReg` + `L2` gradients scaled all gradients down by `~100×–1500×` to `~5e-7` (near `AdamW.eps`), starving H1/H2 learning completely.
+   - **X-Ray (`2,430` val frames):** `loss` converged `9.01 → 2.97` (`cos_Z = 0.00017`, `erank(Z) = 20.6` val / `33.5` train, `erank(H) = 15.1` val / `18.3` train), `SADL status = "O"` (`f_H = 0.004`), `xy_pre R^2 = 0.0035`, `planning SR = 0.0%` (`0/5`) — expected while fine splits are stuck on static walls at 3.9% of full training steps.
+
+### Fixes Implemented
+1. **Isolated `level1_soca_gaze` param group & dedicated LR ([hjepa_utils.py](../h_jepa/hjepa_utils.py), [main_hjepa.py](../h_jepa/main_hjepa.py), `*_soca96.yaml`):**
+   - Added `split_level1_soca_gaze_params(level1_module)` to separate `(scout, gaze_head, coarse_idm)` into `"level1_soca_gaze"` with `level1.soca_gaze_lr = 1.0e-3` (while keeping `level1.lr = 5e-5` unchanged for ViT/projector/predictor).
+2. **Isolated gradient clipping ([main_hjepa.py](../h_jepa/main_hjepa.py)):**
+   - Updated `GradClipModule.clip_gradients` to clip `"level1_soca_gaze"` independently (`max_norm = 1.0`) from the main world-model parameters so `SIGReg`/`L2` spikes never crush H1/H2/H3 gradients.
+3. **Diagnostic logging & test ([callbacks.py](../h_jepa/models/socajepa/callbacks.py), [test_socajepa.py](../h_jepa/tests/test_socajepa.py)):**
+   - Logged `train/soca/coarse_idm_grad_norm` in `SocaGazeGradNormCallback` and added `test_split_level1_soca_gaze_params_disjoint_and_complete`.
+4. **3-Tier Focus Overlays & Expanded Notebook Visuals ([viz_socajepa.py](../h_jepa/scripts/viz_socajepa.py), [plot_notebook_summary.py](../h_jepa/scripts/plot_notebook_summary.py), 7 notebooks):**
+   - Upgraded `*_splits.png` to display Tier 1 (coarse background tint), Tier 2 (cyan dashed runner-up ranks 9–16), Tier 3 (red+yellow `2×2` fine splits), and gaze probability heatmap, plus a side-by-side `*_gaze_heatmap.png` comparing live 3-tier splits, H1 `w_t^IDM`, H2/H3 `softmax(l_t)`, and goal 3-tier splits.
+   - Added `*_diagnostics_detail.png` (Pred/SIGReg, `cos_H`/`cos_Z`, `idm_max_weight` & `H(q)-H(w)` gap, LR schedules) and `*_planning_breakdown.png` (per-task pass/fail & horizon latency) across all 7 training/eval notebooks.
+
+---
+
 ## 2026-12-12 — Fix Kaggle `T4` Step-87 `OutOfMemoryError` (`14.06 GiB` Cross-Step Tensor Retention)
 
 ### Root Cause

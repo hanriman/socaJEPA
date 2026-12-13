@@ -46,6 +46,8 @@ python h_jepa/scripts/viz_socajepa.py --ckpt <ckpt> --h5 <val.h5> --out outputs/
 pytest h_jepa/tests/test_socajepa.py -v
 ```
 
+> **Data note (FourRoom):** the official `val`, `probing`, and `probing_val` files are prefixes of the same `fourroom_tp35_d1` collection seed, so world-model training sees a substantial fraction of val frames, probing heads evaluate on a prefix of their own training file, and the 50 official planning tasks come from val. Probe/decoding $R^2$ are decodability diagnostics, not held-out generalization, and absolute planning SR is optimistic vs. a disjoint benchmark; paired/relative comparisons remain valid because all arms use the same files and tasks. Details in [docs/spec.md §4.2](docs/spec.md#42-benchmarks-uniform-h-jepa-l2-anchors-seeds--platform-allocation).
+
 ## Notebooks
 
 - **Kaggle `T4 x2` (FourRoom `L2`, 7 runs — auto-zips outputs at session end):**

@@ -22,6 +22,12 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 5. **Regression Tests & Verification ([test_socajepa.py](../h_jepa/tests/test_socajepa.py)):**
    - Added 6 targeted regression tests covering single-pass `GradScaler` unscaling, Boltzmann H2 weighting, `HF ViT` `mask_token` freeze, atomic checkpoint mirroring, `.pt` OOD probing, and the 3-panel RQ4 plot.
 
+### Data-Provenance Clarification (Added 2026-12-13, Doc/Diagnostics Only)
+- **Finding:** The official FourRoom files `fourroom_tp35_d1_val` (150 episodes), `fourroom_tp35_d1_probing` (600), and `fourroom_tp35_d1_probing_val` (150) are all prefixes of the same `fourroom_tp35_d1` collection seed (`3072`), per the [official dataset card](https://huggingface.co/datasets/jepa-world-models/h-jepa). World-model training samples `1M`/`1.5M` transitions by episode, so a substantial fraction of val frames were seen; final probing heads train on the 600-episode file and evaluate on a prefix of it; and the official 50 planning tasks come from the val split.
+- **Interpretation:** This is upstream protocol, not a socaJEPA training/eval bug. Probe/decoding $R^2$ are decodability diagnostics rather than held-out generalization, and absolute planning SR is optimistic relative to a truly disjoint benchmark. All arms use the same official files and 50 tasks, so paired/relative claims remain valid.
+- **Action:** Documented canonically in [spec.md §4.2](spec.md#42-benchmarks-uniform-h-jepa-l2-anchors-seeds--platform-allocation) with cross-references in [experiment_design.md](experiment_design.md) and [README.md](../README.md); **no data re-split** (preserves 1:1 comparability with official checkpoints and paper anchors). A disjoint split for held-out probe/decoding diagnostics is listed as future work.
+- **Stale Gate/Plot Labels Fixed:** Gate #3 checklist text now matches the recalibrated `status not in {"D", "C"}` criterion, Gate #4 text cites the latest mini-run numbers (`99.96%` live exact / `100%` goal / `6.89%` split), and the `f_H` plot label no longer implies a `>= 0.5` threshold.
+
 ---
 
 ## 2026-12-13 — Full Repository Audit & Validity Remediation (Pre-Stage-0 Hardening)
@@ -281,8 +287,8 @@ Decoupling `(scout, gaze_head, coarse_idm)` into `"level1_soca_gaze"` (`lr=1e-3`
 
 - [x] **Gate 1 — Efficiency Win:** `socaJEPA-96` lower peak VRAM & faster ms/step than `Uniform-256` at matched batch size on `T4` *(T4 `bs=64 fp16`: `4.66` vs `9.59 GB` = `-51.4%` VRAM, `400.5` vs `609.3 ms/step` = `1.52×` faster, `1.231` vs `3.395` GFLOPs = `2.76×` lower)*.
 - [x] **Gate 2 — Dual Gradient Flow:** Both H1/H2 (`IDM -> KL`) and H3 (`STE`, checked with `lambda_gaze=0`) non-zero & finite *(T4 mini run verified: H1/H2 `||g gaze||` / `||g scout||` active with `gaze_kl` dropping `3.2 -> 1.3`, H3 STE `||grad|| = 7.80e-6 > 0`)*.
-- [ ] **Gate 3 — Healthy Latents:** Read-only SADL `status == N` (`f_H >= 0.5`, high `erank(H)`, zero collapse) *(pending official `Uniform-256` X-ray calibration; mini run gave `status=O, f_H=0.005, erank(Z)=28.6`)*.
-- [x] **Gate 4 — Emergent Lock-On:** Agent cell recall `> 62.5%` on live `o_t` and single-frame `o_goal` *(T4 mini run verified: **`99.2%` live exact / `100.0%` goal exact**, `0.84%` distractor split rate)*.
+- [ ] **Gate 3 — Healthy Latents:** Read-only SADL `status not in {"D", "C"}` with `cos_Z < 0.05` and `erank(H)`/`erank(Z)` tracking the official `Uniform-256` anchor (`erank(H)=42.67`, `erank(Z)=83.63`, `f_H=0.1538`, `status="O"`; no `f_H >= 0.5` requirement) *(pending full Stage-0 run; mini run gave `status=O, f_H=0.005, erank(Z)=28.6`)*.
+- [x] **Gate 4 — Emergent Lock-On:** Agent cell recall `> 62.5%` on live `o_t` and single-frame `o_goal` *(latest mini run `20261213_100813`: **`99.96%` live exact / `100.0%` goal exact**, `6.89%` distractor split rate)*.
 - [ ] **Gate 5 — Planning Integrity:** Beats `Uniform-64` & `Random-Split-96`, competitive with downloaded `Uniform-256` (`81.3 ± 6.7%`).
 
 ---

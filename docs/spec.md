@@ -1,4 +1,4 @@
-# socaJEPA: Technical & Experimental Specification (v4)
+# socaJEPA: Technical & Experimental Specification (v4.1)
 
 **socaJEPA** (*Self-Supervised Object-Centric Active JEPA*) is a standalone self-supervised visual world-modeling architecture that replaces the uniform $16 \times 16$ (`256`-token) Level-1 Vision Transformer stem of H-JEPA with an **action-grounded, top-down 2-level QuadTree-B tokenizer** operating at a strictly fixed **`96`-token** budget ($2.67\times$ shorter sequence length). It achieves substantial VRAM and runtime reduction directly at the input tokenizer without pretrained teachers, external object detectors, reinforcement learning policies, custom sparse CUDA kernels, or $O(N^2)$ bottom-up clustering.
 
@@ -114,6 +114,8 @@ Main-table runs use upstream H-JEPA's exact **3 seeds (`{42, 43, 44}`)** with **
 | **OGBench Cube** | `cube_hjepa_l2`, Colab (`L4`) | `224×224` / `14 px`, `8 ep` | `47.3 ± 2.7%` | `Uniform-256` (dl 3s), `socaJEPA-96` (3s) | **2-region split:** robot end-effector + cube prior to grasp |
 | **Visual AntMaze** | `ant_hjepa_l2`, Colab (`L4`) | `64×64` / `4 px`, `5 ep` (`L1 proprio=true`) | `39.3 ± 3.7%` | `Uniform-256` (dl 3s), `socaJEPA-96` (3s) | Fine ant body/leg pose + coarse corridor geometry |
 
+**Evaluation-data provenance (FourRoom).** The official H-JEPA FourRoom files are **not disjoint**: `fourroom_tp35_d1_val` (150 episodes), `fourroom_tp35_d1_probing` (600 episodes), and `fourroom_tp35_d1_probing_val` (150 episodes) are all prefixes of the same `fourroom_tp35_d1` collection seed (`3072`), as documented on the [official dataset card](https://huggingface.co/datasets/jepa-world-models/h-jepa). World-model training subsamples `1M`/`1.5M` transitions by episode from the full training file, so a substantial fraction of validation frames were seen during training; the final probing heads train on the 600-episode file and evaluate on a prefix of it; and the official 50 planning tasks are drawn from the val split. Consequently, probe/decoding $R^2$ are **decodability diagnostics rather than held-out generalization**, and absolute planning SR is optimistic relative to a truly disjoint benchmark. This is upstream protocol, not a socaJEPA bug: all arms consume the same official files and 50 tasks, so paired and relative claims (`socaJEPA-96` vs. `Uniform-256` / `Uniform-64` / `Random-Split-96`) remain valid. The current paper does **not** re-split the data (preserving 1:1 comparability with official checkpoints and paper anchors); a disjoint split reserved for held-out probe/decoding diagnostics is deferred to future work.
+
 ### 4.3 Surgical Single-Seed Ablations (3 Runs Total, Seed `42`)
 
 Each component ablation is placed on the single benchmark that directly exercises its mechanism (`Uniform-64` → `socaJEPA-96` → `Uniform-256` already provides the 3-point token/VRAM Pareto curve `64 → 96 → 256`):
@@ -138,7 +140,7 @@ Evaluate frozen checkpoints zero-shot on FourRoom `L2` (Kaggle) under **uncontro
 ### Mandatory Logged Diagnostics
 
 * **Planning & Efficiency:** Upstream `H-JEPA L2` task success rate (3-seed mean ± SE on 50 fixed tasks), exact `2× fwd` planner TFLOPs/ep, peak allocated/reserved GPU VRAM (GB), wall-clock ms/step and s/epoch (benchmarked on matched hardware/batch size against `Uniform-256`), and Level-1 encoder GFLOPs.
-* **Representation Health (Read-Only):** Fold-standardized, NaN-safe episode-disjoint `GroupKFold-5` Ridge probes (`xy`, `block_xy`, `block_ori`, `distractor0_xy`, `distractor_mean_xy`, probing full `FusionEncoder` `embed_1` with `proprio` on AntMaze), plus fixed-probe $\text{erank}(H)$, $\text{erank}(Z)$ (isolated pixel `pixel_embed_1` in trainer health + `erank_z_fused` and `health_pixel` in `probe_latents.py` when `FusionEncoder` is used), variation energy fraction $f_H$, mean off-diagonal cosine, and four-way seed status (`N/O/D/C`) following Sun et al. (2026) — logged in both `"val"` and `"validate"` stages at zero extra training cost.
+* **Representation Health (Read-Only):** Fold-standardized, NaN-safe episode-disjoint `GroupKFold-5` Ridge probes (`xy`, `block_xy`, `block_ori`, `distractor0_xy`, `distractor_mean_xy`, probing full `FusionEncoder` `embed_1` with `proprio` on AntMaze), plus fixed-probe $\text{erank}(H)$, $\text{erank}(Z)$ (isolated pixel `pixel_embed_1` in trainer health + `erank_z_fused` and `health_pixel` in `probe_latents.py` when `FusionEncoder` is used), variation energy fraction $f_H$, mean off-diagonal cosine, and four-way seed status (`N/O/D/C`) following Sun et al. (2026) — logged in both `"val"` and `"validate"` stages at zero extra training cost. *(Probe/decoding scores inherit the upstream FourRoom split overlap described in §4.2; read them as decodability diagnostics, not held-out generalization.)*
 * **Gaze Emergence:** Verified non-zero H3 norm $\Vert{}\nabla_{g_\phi} \mathcal{L}_{\text{WM}}\Vert{}_{\text{H3}} > 0$ (checked with $\lambda_{\text{gaze}}=0$), 2D pixel-grid entity cell recall (`agent` + Push-T `block` on both live $o_t$ and true terminal goal $o_{\text{goal}}$), camera-agnostic `gaze_entropy` / `top8_mass` / `gaze_conf_eff_frac_level1` / `idm_motion_scale_level1`, multi-distractor `distractor_split_rate` (with exact `d/64` chance) & `distractor_recall_any`, and qualitative 3-tier split overlays.
 
 ### Stage-0 Go/No-Go Gate (FourRoom `L2` on Kaggle `T4 x2`, Seed `42`)
@@ -188,6 +190,7 @@ Advance to Stage 1/Colab only after all five gates pass on FourRoom `L2`:
 
 * **Hidden-Layer `LayerNorm(2048)` + `SADL` & Photometric / Push-T Visual OOD:** Replacing `BatchNorm1d(2048)` with `LayerNorm(2048)` (Zhang, 2026) paired with `SADL` (Sun et al., 2026), testing zero-shot darkened-floor OOD shifts ($\alpha \in \{0.5, 1.0\}$), and adding visual distractors to `PushT`.
 * **Additional Hyperparameter Sweeps & Deeper Hierarchy (`H-JEPA L3`):** Fine-grained budget sweep ($m \in \{4, 12\}$), $m_{\text{rand}} = 0$ ablation, and optional `L3` confirmation on `64×64` Visual AntMaze (`73.3%` anchor) once the 19-run uniform `H-JEPA L2` study completes.
+* **Disjoint FourRoom Probe/Decoding Split:** Build an episode-disjoint held-out split (beyond the upstream prefix files in §4.2) for stricter probe/decoding generalization diagnostics, while keeping the official files and 50 tasks for the main planning table.
 
 ---
 

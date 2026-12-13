@@ -28,6 +28,7 @@ wandb:
     id: null
     resume: allow
 train_dataset:
+  # Prefix of fourroom_tp35_d1 (shared seed 3072); see docs/spec.md §4.2.
   name: fourroom_tp35_d1_probing
   keys_to_load:
   - pixels
@@ -45,6 +46,8 @@ train_dataset:
     num_steps: 1
   total_transitions: 160000
 eval_dataset:
+  # Also a prefix of fourroom_tp35_d1, so probe/decoding R² are decodability diagnostics,
+  # not held-out generalization; see docs/spec.md §4.2.
   name: fourroom_tp35_d1_probing_val
   keys_to_load:
   - pixels

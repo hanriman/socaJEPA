@@ -103,6 +103,9 @@ eval:
   goal_offset_steps: 60
   eval_budget: 210
   img_size: 224
+  # Official H-JEPA val file; a prefix of fourroom_tp35_d1 (shared collection seed 3072).
+  # Planning tasks are drawn from this split, so absolute SR is optimistic vs. a disjoint benchmark.
+  # See docs/spec.md §4.2 "Evaluation-data provenance".
   dataset_name: fourroom_tp35_d1_val
   callables:
   - method: _set_state

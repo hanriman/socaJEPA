@@ -271,9 +271,8 @@ def plot_train_dashboard(run_dir: Path, out_path: Path) -> Path | None:
         ax2.spines["top"].set_visible(False)
         xs, ys = fh_series
         ax2.plot(xs, ys, label="f_H", color="#dc2626", linestyle="--", linewidth=1.3)
-        ax2.axhline(0.5, color="#dc2626", linestyle=":", alpha=0.5, linewidth=1.0)
         ax2.set_ylim(0.0, 1.05)
-        ax2.set_ylabel("f_H (healthy >= 0.5)", color="#dc2626")
+        ax2.set_ylabel("f_H (Gate 3: status not D/C; Uniform-256 ≈ 0.154)", color="#dc2626")
         ax2.tick_params(axis="y", labelcolor="#dc2626")
         ok_h = True
     ax.set_title("Read-Only SADL Representation Health")

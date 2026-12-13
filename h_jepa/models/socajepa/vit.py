@@ -187,7 +187,7 @@ class SocaViT(nn.Module):
         for name, module in self.named_modules():
             if "geom_pos_mlp" in name or "gaze_head" in name:
                 continue
-            if isinstance(module, nn.Linear):
+            if isinstance(module, (nn.Linear, nn.Conv2d)):
                 nn.init.trunc_normal_(module.weight, std=0.02)
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)

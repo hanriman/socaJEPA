@@ -388,30 +388,32 @@ def create_world_model(cfg):
 
         if level == 1:
             cidm_cfg = level_cfg.get("coarse_idm", None)
-            if (
-                cidm_cfg is not None
-                and bool(cidm_cfg.get("enabled", False))
-                and (
-                    float(cidm_cfg.get("lambda_idm", 0.0)) > 0
-                    or float(cidm_cfg.get("lambda_gaze", 0.0)) > 0
-                )
-            ):
-                from models.socajepa import CoarseAttentionIDM
+            if cidm_cfg is not None and bool(cidm_cfg.get("enabled", False)):
+                lambda_idm = float(cidm_cfg.get("lambda_idm", 0.0))
+                lambda_gaze = float(cidm_cfg.get("lambda_gaze", 0.0))
+                if lambda_gaze > 0 and lambda_idm <= 0:
+                    raise ValueError(
+                        "level1.coarse_idm requires lambda_idm > 0 when lambda_gaze > 0 "
+                        "(H2 distills from H1 IDM; lambda_idm=0 leaves coarse_idm unused in DDP)."
+                    )
+                if lambda_idm > 0:
+                    from models.socajepa import CoarseAttentionIDM
 
-                # Locate SocaViT scout_dim (handles both ProjectedEncoder and FusionEncoder).
-                enc_root = (
-                    encoder.pixel_encoder.encoder
-                    if hasattr(encoder, "pixel_encoder")
-                    else encoder.encoder
-                )
-                scout_dim = int(getattr(getattr(enc_root, "config", None), "scout_dim", 96))
-                l1_action_dim = int(cfg.data.dataset.level1.frameskip) * int(cfg.level1.wm.action_dim)
-                jepa.coarse_idm = CoarseAttentionIDM(
-                    scout_dim=scout_dim,
-                    action_dim=l1_action_dim,
-                    score_hidden_dim=int(cidm_cfg.get("score_hidden_dim", 128)),
-                    act_hidden_dim=int(cidm_cfg.get("act_hidden_dim", 192)),
-                )
+                    # Locate SocaViT scout_dim (handles both ProjectedEncoder and FusionEncoder).
+                    enc_root = (
+                        encoder.pixel_encoder.encoder
+                        if hasattr(encoder, "pixel_encoder")
+                        else encoder.encoder
+                    )
+                    scout_dim = int(getattr(getattr(enc_root, "config", None), "scout_dim", 96))
+                    l1_action_dim = int(cfg.data.dataset.level1.frameskip) * int(cfg.level1.wm.action_dim)
+                    jepa.coarse_idm = CoarseAttentionIDM(
+                        scout_dim=scout_dim,
+                        action_dim=l1_action_dim,
+                        score_hidden_dim=int(cidm_cfg.get("score_hidden_dim", 128)),
+                        act_hidden_dim=int(cidm_cfg.get("act_hidden_dim", 192)),
+                        init_motion_scale=float(cidm_cfg.get("init_motion_scale", 1.0)),
+                    )
 
         jepas.append(jepa)
 

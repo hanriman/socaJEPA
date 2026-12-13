@@ -205,6 +205,24 @@ class QuadTreeTokenizer(nn.Module):
         self.register_buffer("coarse_geom", coarse_geom, persistent=False)  # (64, 3)
         self.register_buffer("fine_geom", fine_geom, persistent=False)  # (64, 4, 3)
 
+        # Deterministic per-frame content-hash buffers for Random-Split eval mode.
+        eval_gen = torch.Generator().manual_seed(0)
+        self.register_buffer(
+            "_eval_rand_weights",
+            torch.randn(in_chans, self.coarse_grid, self.coarse_grid, generator=eval_gen, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_eval_rand_freqs",
+            torch.arange(1, self.num_coarse + 1, dtype=torch.float32) * 12.9898 + 78.233,
+            persistent=False,
+        )
+        self.register_buffer(
+            "_eval_rand_phases",
+            torch.rand(self.num_coarse, generator=eval_gen, dtype=torch.float32) * (2.0 * math.pi),
+            persistent=False,
+        )
+
     @property
     def num_spatial_tokens(self) -> int:
         if self.mode == "uniform_64":
@@ -233,6 +251,25 @@ class QuadTreeTokenizer(nn.Module):
             rand_scores = rand_scores.masked_fill(mask, -1.0)
             rand_idx = torch.topk(rand_scores, k=m_rand, dim=-1).indices
             return torch.cat([exploit_idx, rand_idx], dim=-1)
+
+    def _select_random_splits(self, coarse_img: Tensor) -> Tensor:
+        """Select m random cells (stochastic in train mode; content-hashed deterministic in eval)."""
+        B = coarse_img.size(0)
+        if self.training:
+            rand_scores = torch.rand((B, self.num_coarse), device=coarse_img.device, dtype=torch.float32)
+            return torch.topk(rand_scores, k=self.num_splits, dim=-1).indices
+
+        G = self.coarse_grid
+        P = self.patch_size
+        with disable_autocast(coarse_img.device):
+            cell_means = coarse_img.float().reshape(B, coarse_img.size(1), G, P, G, P).mean(dim=(3, 5))
+            weights = self._eval_rand_weights.to(device=coarse_img.device, dtype=torch.float32)
+            sig = (cell_means * weights.unsqueeze(0)).sum(dim=(1, 2, 3))
+            freqs = self._eval_rand_freqs.to(device=coarse_img.device, dtype=torch.float32)
+            phases = self._eval_rand_phases.to(device=coarse_img.device, dtype=torch.float32)
+            raw = torch.sin(sig[:, None] * freqs[None, :] + phases[None, :]).abs() * 43758.5453
+            rand_scores = raw - torch.floor(raw)
+            return torch.topk(rand_scores, k=self.num_splits, dim=-1).indices
 
     def forward(self, img: Tensor) -> TokenizerOutput:
         """Tokenize ``img`` ``(B, 3, H, W)`` into dense spatial tokens and arena geometry."""
@@ -265,8 +302,7 @@ class QuadTreeTokenizer(nn.Module):
         if self.mode == "random_split":
             scout_feats = None
             gaze_logits = None
-            rand_scores = torch.rand((B, self.num_coarse), device=img.device, dtype=torch.float32)
-            split_idx = torch.topk(rand_scores, k=self.num_splits, dim=-1).indices  # (B, m)
+            split_idx = self._select_random_splits(coarse_img)  # (B, m)
         else:
             scout_feats = self.scout(coarse_img)  # (B, 64, scout_dim)
             gaze_logits = self.gaze_head(scout_feats)  # (B, 64) float32
@@ -279,12 +315,15 @@ class QuadTreeTokenizer(nn.Module):
         idx_f = split_idx[:, :, None, None].expand(-1, -1, 4, self.embed_dim)
         x_f_sel = x_fine.gather(1, idx_f)  # (B, m, 4, D)
 
-        # 5. H3 Fine-Minus-Coarse STE Bridge (bit-exact x_f forward; grad w.r.t. p is <g, x_f - x_c>).
+        # 5. H3 Fine-Minus-Coarse STE Bridge (mean-centered FP32 sigmoid; bit-exact x_f forward).
         if gaze_logits is not None and self.ste_enabled:
             with disable_autocast(gaze_logits.device):
-                p_sel = torch.sigmoid(gaze_logits.gather(1, split_idx))  # (B, m) fp32
+                l_f = gaze_logits.float()
+                l_centered = l_f - l_f.mean(dim=-1, keepdim=True)
+                p_sel = torch.sigmoid(l_centered.gather(1, split_idx))  # (B, m) fp32
                 ste_zero = (p_sel - p_sel.detach())[:, :, None, None]  # 0 forward, grad=1 w.r.t. p_sel
-            x_f_sel = x_f_sel + ste_zero.to(dtype=x_f_sel.dtype) * (x_f_sel - x_c_sel)
+                diff_f = (x_f_sel.float() - x_c_sel.float()).detach()
+                x_f_sel = (x_f_sel.float() + ste_zero * diff_f).to(dtype=x_f_sel.dtype)
 
         x_f_flat = x_f_sel.reshape(B, self.num_splits * 4, self.embed_dim)  # (B, 4m, D)
 

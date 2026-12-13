@@ -43,18 +43,19 @@ Every input frame $o_t \in \mathbb{R}^{3 \times H \times W}$ with native patch s
 ### 2.2 Tiny Separate Coarse Scout & 1-Frame Gaze Head
 
 * **Tiny Separate Scout ($E_{\text{scout}}$):** A dedicated 2-block Transformer (`dim = 96`, 3 heads, standard 2D grid positional encoding) over the 64 coarse cells producing $F_t \in \mathbb{R}^{64 \times 96}$. Keeping the scout decoupled from ViT-Tiny avoids gradient interference between coarse localization and fine visual encoding at negligible parameter (~4% of ViT-Tiny) and VRAM cost.
-* **1-Frame Gaze Head ($g_\phi$):** A lightweight per-cell MLP mapping $F_t \mapsto l_t \in \mathbb{R}^{64}$, outputting both per-cell split probabilities $p_{t,i} = \sigma(l_{t,i})$ (for H3) and normalized spatial gaze $\hat{w}_t = \text{softmax}(l_t) \in \Delta^{64}$ (for H2). Because $g_\phi$ takes only a single frame $o_t$, live observations and static goal frames $o_{\text{goal}}$ execute the exact same forward pass at evaluation.
+* **1-Frame Gaze Head ($g_\phi$):** A lightweight per-cell MLP mapping $F_t \mapsto l_t \in \mathbb{R}^{64}$, outputting both mean-centered per-cell split probabilities $\tilde{p}_{t,i} = \sigma(l_{t,i} - \bar{l}_t)$ (for H3) and normalized spatial gaze $\hat{w}_t = \text{softmax}(l_t) \in \Delta^{64}$ (for H2). Because $g_\phi$ takes only a single frame $o_t$, live observations and static goal frames $o_{\text{goal}}$ execute the exact same forward pass at evaluation.
 
 ### 2.3 QuadTree-B Append Selection (Fixed $m = 8 \implies N = 96$ Tokens)
 
 * **Inference Selection:** Select the top $m = 8$ cell indices $\mathcal{I}_t = \text{TopK}(l_t, m=8) \subset \{1, \dots, 64\}$ independently across the entire $8 \times 8$ grid—enabling freeform single-region or multi-region focus islands in one forward pass without NMS thresholds or contiguity rules.
 * **Training Exploration Splits:** Select the top $m_{\text{exploit}} = 6$ cells from $l_t$ plus $m_{\text{rand}} = 2$ distinct cells sampled uniformly at random from the remaining 58 cells, ensuring stationary manipulable objects are regularly probed by H3 and maintaining invariance to small gaze shifts between $o_t$ and $o_{\text{goal}}$.
+* **Random-Split-96 Eval Determinism:** For the `Random-Split-96` baseline, training uses stochastic per-frame `torch.rand`, while evaluation (`not self.training`) uses a deterministic fixed-seed per-frame content hash over coarse cell RGB means so static goal frames $o_{\text{goal}}$ produce identical embeddings across repeated MPC replanning calls.
 * **QuadTree-B Packing:** Keep **all 64** coarse cells intact and append the $4m = 32$ fine children from $\mathcal{I}_t$, producing a strictly dense `[B, 96, D]` sequence (`97` tokens with `[CLS]`) with zero padding masks and full native PyTorch SDPA throughput.
 
 ### 2.4 Scene-Centered Geometry & Stateless ViT-Tiny
 
-* **Arena-Centered Geometry (`geom_pos_mlp` + SR-RoPE):** Every spatial token carries its arena-centered normalized box center $(c_{x,j}, c_{y,j}) \in [-1, 1]^2$ and log-scale scalar $\tilde{s}_j = \log_2(s_j / P) \in \{0, 1\}$, injected via a zero-initialized FP32 residual `geom_pos_mlp(cx, cy, s_tilde)` before Block 1 and via continuous arena-centered SR-RoPE in every attention layer (with `[CLS]` pinned at `(0, 0)`).
-* **Stateless Level-1 ViT-Tiny:** Processes the 97 tokens through 12 standard blocks (`D = 192`, 3 heads) with no multi-frame video canvas—preventing history mismatch against single-frame goal embeddings $z_{\text{goal}}$ during planning.
+* **Arena-Centered Geometry (`geom_pos_mlp` + SR-RoPE):** Every spatial token carries its arena-centered normalized box center $(c_{x,j}, c_{y,j}) \in [-1, 1]^2$ and log-scale scalar $\tilde{s}_j = \log_2(s_j / P) \in \{0, 1\}$, injected via a zero-initialized FP32 residual `geom_pos_mlp(cx, cy, s_tilde)` before Block 1 and via continuous arena-centered SR-RoPE in every attention layer (with `[CLS]` pinned at `(0, 0)`). Wavelengths span $[100^{1/16}, 100] \approx [1.33, 100.0]$ fine-patch units (avoiding `period = 1.0` Nyquist aliasing on patch-unit grids).
+* **Stateless Level-1 ViT-Tiny:** Processes the 97 tokens through 12 standard blocks (`D = 192`, 3 heads) with no multi-frame video canvas—preventing history mismatch against single-frame goal embeddings $z_{\text{goal}}$ during planning. Both `nn.Linear` and `nn.Conv2d` patch stems use `trunc_normal_(std=0.02)` initialization (matching HuggingFace `ViTModel`).
 * **Projector & Predictor Heads:** Standard upstream H-JEPA `MLP(192 -> 2048 -> 192)` with `BatchNorm1d(2048)` + `GELU` (`projector` and `pred_proj`).
 
 ---
@@ -67,23 +68,24 @@ $$\mathcal{L}_{\text{total}} = \underbrace{\mathcal{L}_{\text{H-JEPA}}(Z) + \lam
 
 $$s_{t,i} = \text{MLP}_{\text{score}}\big([\Delta_{t,i}, |\Delta_{t,i}|]\big) + \alpha \cdot \text{clip}\Big(\tfrac{m_{t,i} - \mu_t(m)}{\max(\sigma_t(m), 10^{-3})}, -4, 8\Big), \qquad w_t^{\text{IDM}} = \text{softmax}(s_t) \in \Delta^{64}$$
 
-  where $\mu_t, \sigma_t$ are taken over the 64 coarse cells of frame $t$, $\alpha$ is a learnable `motion_scale` (init `1.0`), and $\text{MLP}_{\text{score}}$ has **no leading LayerNorm** (so static cells with $\Delta \approx 0$ are never rescaled to unit variance). Pool $u_t = \sum_{i=1}^{64} w_{t,i}^{\text{IDM}}[F_{t,i}, \Delta_{t,i}]$ and minimize $\mathcal{L}_{\text{IDM}} = \Vert{}\text{MLP}_{\text{act}}(u_t) - a_t\Vert{}_2^2$. The relative-motion prior breaks the 64-way softmax dilution barrier from step 0 (a raw-feature or absolute-magnitude score leaves $w_t^{\text{IDM}}$ near-uniform, $H \approx \ln 64$, see EXPERIMENT_LOG 2026-12-12); $\mathcal{L}_{\text{IDM}}$ then sharpens it from *moving* cells onto *controllable* ones, since uncontrollable distractors carry zero mutual information with $a_t$.
+  where $\mu_t, \sigma_t$ are taken over the 64 coarse cells of frame $t$, $\alpha$ is a learnable `motion_scale` (`init = 1.0` on static-camera benchmarks FourRoom/Push-T/Cube; `init = 0.0` on moving-camera Visual AntMaze so sweeping corridor walls are not prioritized at step 0), and $\text{MLP}_{\text{score}}$ has **no leading LayerNorm** (so static cells with $\Delta \approx 0$ are never rescaled to unit variance). Pool $u_t = \sum_{i=1}^{64} w_{t,i}^{\text{IDM}}[F_{t,i}, \Delta_{t,i}]$ and minimize $\mathcal{L}_{\text{IDM}} = \Vert{}\text{MLP}_{\text{act}}(u_t) - a_t\Vert{}_2^2$. The relative-motion prior breaks the 64-way softmax dilution barrier from step 0 (a raw-feature or absolute-magnitude score leaves $w_t^{\text{IDM}}$ near-uniform, $H \approx \ln 64$, see EXPERIMENT_LOG 2026-12-12); $\mathcal{L}_{\text{IDM}}$ then sharpens it from *moving* cells onto *controllable* ones, since uncontrollable distractors carry zero mutual information with $a_t$.
 * **H2 — Single-Frame Gaze Distillation (Train Only):** $\mathcal{L}_{\text{gaze}} = D_{\text{KL}}(\text{sg}(w_t^{\text{IDM}}) \,\Vert{}\, \hat{w}_t)$ computed on those same consecutive Level-1 frames transfers the action-grounded spotlight into the 1-frame gaze head $g_\phi$ without corrupting IDM gradients, using a mild weight so H1 acts as a prior rather than drowning out H3.
-* **H3 — Fine-Minus-Coarse STE Bridge (Pure-SSL Multi-Region Discovery):** For each selected parent cell $i \in \mathcal{I}_t$ and child $c \in \{1..4\}$, feed ViT-Tiny:
+* **H3 — Fine-Minus-Coarse STE Bridge (Pure-SSL Multi-Region Discovery):** Using mean-centered split probabilities $\tilde{p}_{t,i} = \sigma(l_{t,i} - \bar{l}_t)$ strictly in **FP32**, feed ViT-Tiny for each selected parent cell $i \in \mathcal{I}_t$ and child $c \in \{1..4\}$:
 
-$$\tilde{x}_{i,c} = x_i^{\text{coarse}} + \big(1 + p_{t,i} - \text{sg}(p_{t,i})\big)\big(x_{i,c}^{\text{fine}} - x_i^{\text{coarse}}\big)$$
+$$\tilde{x}_{i,c} = x_{i,c}^{\text{fine}} + \big(\tilde{p}_{t,i} - \text{sg}(\tilde{p}_{t,i})\big)\,\text{sg}\big(x_{i,c}^{\text{fine}} - x_i^{\text{coarse}}\big)$$
 
-Forward passes see pure native `P×P` patches ($\tilde{x}_{i,c} \equiv x_{i,c}^{\text{fine}}$); backward passes route $\partial \mathcal{L}_{\text{WM}} / \partial p_{t,i} = \sum_{c=1}^{4} \langle \nabla_{\tilde{x}_{i,c}} \mathcal{L}_{\text{WM}},\, x_{i,c}^{\text{fine}} - x_i^{\text{coarse}} \rangle$ from **both L1 and L2 world-model losses** directly into $g_\phi$, pulling leftover splits onto stationary manipulable objects (untouched T-block, cube, tight doorways) where fine edges improve short- and long-horizon prediction.
+Forward passes see bit-exact native `P×P` patches ($\tilde{x}_{i,c} \equiv x_{i,c}^{\text{fine}}$); backward passes route $\partial \mathcal{L}_{\text{WM}} / \partial \tilde{p}_{t,i} = \sum_{c=1}^{4} \langle \nabla_{\tilde{x}_{i,c}} \mathcal{L}_{\text{WM}},\, x_{i,c}^{\text{fine}} - x_i^{\text{coarse}} \rangle$ from **both L1 and L2 world-model losses** directly into $g_\phi$. Mean-centering $l_t$ before $\sigma(\cdot)$ prevents H2's shift-invariant `softmax` from saturating stationary cells into $\sigma'(l) \to 0$, keeping H3 active to pull leftover splits onto stationary manipulable objects (untouched T-block, cube, tight doorways).
 
-### Locked Starting Loss Weights
+### Locked Starting Loss Weights & Optimizer Isolation
 
 | Hyperparameter | Locked Default | Role |
 | --- | --- | --- |
 | SIGReg weight $\lambda_D$ | Upstream H-JEPA default per task | Upstream isotropic Gaussian regularizer |
 | Projector / Predictor Norm | Upstream `BatchNorm1d(2048)` | Exact parity with official `H-JEPA 2` checkpoints |
-| Coarse IDM weight $\lambda_{\text{IDM}}$ | `0.1` | Drives H1 action-grounded localization |
+| Coarse IDM weight $\lambda_{\text{IDM}}$ | `0.1` | Drives H1 action-grounded localization (`> 0` required when $\lambda_{\text{gaze}} > 0$) |
 | Gaze KL weight $\lambda_{\text{gaze}}$ | `0.02` | Mild H2 distillation prior into 1-frame head $g_\phi$ |
-| H1 relative-motion prior scale $\alpha$ (`motion_scale`) | `1.0` init, learnable | Breaks 64-way softmax dilution; z-score clipped to `[-4, 8]` |
+| H1 relative-motion prior scale $\alpha$ (`motion_scale`) | `1.0` init (`0.0` on AntMaze), learnable | Breaks 64-way softmax dilution on static cameras without biasing moving-camera AntMaze |
+| Gaze/Scout/IDM param group (`level1_soca_gaze`) | `lr = 1.0e-3`, isolated `clip_grad_norm_ = 1.0` | Prevents global `SIGReg`/L2 gradient clipping from crushing H1/H2/H3 gradients |
 | Exploration split count $m_{\text{rand}}$ | `2` of `m = 8` (train only; `0` at eval) | Stationary-object probing & goal-frame shift robustness |
 
 ---
@@ -92,7 +94,7 @@ Forward passes see pure native `P×P` patches ($\tilde{x}_{i,c} \equiv x_{i,c}^{
 
 ### 4.1 Controlled 4-Arm Model Ladder (`H-JEPA L2` Everywhere)
 
-All four arms share the **identical** upstream `H-JEPA L2` objective (`SIGReg`), `BatchNorm1d(2048)` heads, optimizer, LR schedule, data loader, AR dynamics predictors, Level-2 hierarchy, and 2-level hierarchical planner—isolating tokenization as the sole variable:
+All four arms share the upstream `H-JEPA L2` objective (`SIGReg`), `BatchNorm1d(2048)` heads, data loader, AR dynamics predictors, Level-2 hierarchy, and 2-level hierarchical planner. Remaining documented differences between the downloaded official `Uniform-256` checkpoints and the Kaggle/Colab `SocaViT` arms are noted explicitly for full transparency: `Uniform-256` uses HuggingFace `ViTModel` (learned absolute pos embeddings, `LayerNorm eps=1e-12`, single-GPU `bf16-mixed`), whereas `Uniform-64` / `Random-Split-96` / `socaJEPA-96` share the identical `SocaViT` backbone (continuous 2D SR-RoPE, `LayerNorm eps=1e-6`, `16-mixed` + `SyncBatchNorm` across `T4 x2` on FourRoom; `bf16-mixed` on `L4` for Push-T/Cube/AntMaze), and `socaJEPA-96` adds the isolated `level1_soca_gaze` optimizer group (`lr=1e-3`, separate `clip_grad_norm_=1.0`) for `(scout, gaze_head, coarse_idm)`.
 
 | Model Arm | Tokens $N$ (excl. `[CLS]`) | Tokenizer | Training Cost | Confounder Isolated |
 | --- | --- | --- | --- | --- |
@@ -122,12 +124,12 @@ Each component ablation is placed on the single benchmark that directly exercise
 | 2 | **STE-Only (`No H1/H2 IDM`)** | $\lambda_{\text{IDM}} = \lambda_{\text{gaze}} = 0$ | `96` | FourRoom `L2` (Kaggle `T4 x2`) | RQ2/RQ4: Does Coarse IDM prevent distractor lock-on and speed agent convergence? |
 | 3 | **IDM-Only (`No H3 STE`)** | Detach $p_i$ in STE bridge | `96` | Push-T `L2` (Colab `L4`) | RQ2: Does Push-T degrade without H3 stationary T-block discovery? |
 
-### 4.4 Zero-Shot OOD Distractor Stress-Test Protocol
+### 4.4 Zero-Shot OOD Distractor Stress-Test Protocol (FourRoom)
 
-Evaluate frozen checkpoints zero-shot on FourRoom `L2` (Kaggle) and Push-T `L2` (Colab) under **uncontrollable distractors (`d0..d5`)** (3-seed `Uniform-256` & `socaJEPA-96`, plus seed-42 `Uniform-64`, `Random-Split-96`, and `STE-Only` on FourRoom):
+Evaluate frozen checkpoints zero-shot on FourRoom `L2` (Kaggle) under **uncontrollable distractors (`d0..d5`)** (3-seed `Uniform-256` & `socaJEPA-96`, plus seed-42 `Uniform-64`, `Random-Split-96`, and `STE-Only`):
 
-* On FourRoom, separate **pure clutter-count scaling (`blue d=0..5`, matching the `d=1` training color)** from **unseen multi-color distractors (`d=3, d=5`)** to diagnose any color-channel shortcut in single-frame $g_\phi$.
-* Measure closed-loop planning success drop ($\Delta\text{SR}$), episode-disjoint `GroupKFold-5` Ridge distractor leakage ($R^2$ on frozen pre-projector $H$ and post-projector $Z$), planner-matched `HS=1` rollout NMSE, and **Distractor Split Rate** (fraction of $m=8$ splits wasted on distractor cells).
+* Separate **pure clutter-count scaling (`blue d=0..5`, matching the `d=1` training color via `world.distractor_colors=[[0,114,178]]`)** from **unseen multi-color distractors (`multicolor d=1,3,5`)** using dedicated non-colliding trajectory stems (`fourroom_tp35_ood_{blue,multicolor}_*`) so official `d=1` eval trajectories are never overwritten.
+* Measure closed-loop planning success drop ($\Delta\text{SR}$), fold-standardized episode-disjoint `GroupKFold-5` Ridge distractor leakage ($R^2$ on frozen pre-projector $H$ and post-projector $Z$), **Distractor Split Rate** (fraction of $m=8$ splits wasted on active distractor cells vs. its exact `d/64` random chance), and **Any-Distractor Recall** (`12.5%` chance for $d=1$). *(Push-T visual distractors are deferred to future work.)*
 
 ---
 
@@ -136,8 +138,8 @@ Evaluate frozen checkpoints zero-shot on FourRoom `L2` (Kaggle) and Push-T `L2` 
 ### Mandatory Logged Diagnostics
 
 * **Planning & Efficiency:** Upstream `H-JEPA L2` task success rate (3-seed mean ± SE on 50 fixed tasks), exact `2× fwd` planner TFLOPs/ep, peak allocated/reserved GPU VRAM (GB), wall-clock ms/step and s/epoch (benchmarked on matched hardware/batch size against `Uniform-256`), and Level-1 encoder GFLOPs.
-* **Representation Health (Read-Only):** Episode-disjoint `GroupKFold-5` Ridge probes (`xy`, `block_xy`, `block_ori`, `distractor0_xy`), planner-matched `HS=1` rollout NMSE, plus fixed-probe $\text{erank}(H)$, $\text{erank}(Z)$, variation energy fraction $f_H$, mean off-diagonal cosine, and four-way seed status (`N/O/D/C`) following Sun et al. (2026) — logged at zero extra training cost.
-* **Gaze Emergence:** Verified non-zero H3 norm $\Vert{}\nabla_{g_\phi} \mathcal{L}_{\text{WM}}\Vert{}_{\text{H3}} > 0$ (checked with $\lambda_{\text{gaze}}=0$), entity cell recall (agent + T-block/cube) on live frames $o_t$ and goal frames $o_{\text{goal}}$, Distractor Split Rate, and qualitative 2-level split overlays.
+* **Representation Health (Read-Only):** Fold-standardized, NaN-safe episode-disjoint `GroupKFold-5` Ridge probes (`xy`, `block_xy`, `block_ori`, `distractor0_xy`, probing full `FusionEncoder` `embed_1` with `proprio` on AntMaze), plus fixed-probe $\text{erank}(H)$, $\text{erank}(Z)$, variation energy fraction $f_H$, mean off-diagonal cosine, and four-way seed status (`N/O/D/C`) following Sun et al. (2026) — logged at zero extra training cost.
+* **Gaze Emergence:** Verified non-zero H3 norm $\Vert{}\nabla_{g_\phi} \mathcal{L}_{\text{WM}}\Vert{}_{\text{H3}} > 0$ (checked with $\lambda_{\text{gaze}}=0$), 2D pixel-grid entity cell recall (`agent` + `block` on top-down 2D pixel envs FourRoom/Push-T, using true terminal frame $o_{\text{goal}}$), camera-agnostic `gaze_entropy` / `top8_mass` across all 4 envs (including tracking-camera AntMaze and 3D Cube), multi-distractor `distractor_split_rate` (with exact `d/64` chance) & `distractor_recall_any`, and qualitative 3-tier split overlays.
 
 ### Stage-0 Go/No-Go Gate (FourRoom `L2` on Kaggle `T4 x2`, Seed `42`)
 
@@ -162,8 +164,8 @@ Advance to Stage 1/Colab only after all five gates pass on FourRoom `L2`:
 
 | Environment (Config, Platform) | Input (`img` / `patch`), Epochs | `Uniform-256` *(HF Download)* | `socaJEPA-96` *(Main, 3 seeds)* | Controls *(Seed `42`)* | Surgical Ablations *(Seed `42`)* | Zero-Shot OOD `d0..d5` | **Total Runs** |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **FourRoomDistractors** (`fourroom_hjepa_l2`, Kaggle `T4 x2`) | `224×224` / `14 px`, `7 ep` | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | **2** (`Uniform-64`, `Random-Split-96`) | **2** (`QuadTree-A 88`, `STE-Only`) | Eval only (`blue d=0..5` + `d=3,5`) | **7** |
-| **Push-T** (`pusht_hjepa_l2`, Colab `L4`) | `224×224` / `14 px`, `9 ep` | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | **2** (`Uniform-64`, `Random-Split-96`) | **1** (`IDM-Only`) | Eval only (`d0..d5`) | **6** |
+| **FourRoomDistractors** (`fourroom_hjepa_l2`, Kaggle `T4 x2`) | `224×224` / `14 px`, `7 ep` | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | **2** (`Uniform-64`, `Random-Split-96`) | **2** (`QuadTree-A 88`, `STE-Only`) | Eval only (`blue d=0..5` + `multicolor d=1,3,5`) | **7** |
+| **Push-T** (`pusht_hjepa_l2`, Colab `L4`) | `224×224` / `14 px`, `9 ep` | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | **2** (`Uniform-64`, `Random-Split-96`) | **1** (`IDM-Only`) | — | **6** |
 | **OGBench Cube** (`cube_hjepa_l2`, Colab `L4`) | `224×224` / `14 px`, `8 ep` | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | — | — | — | **3** |
 | **Visual AntMaze** (`ant_hjepa_l2`, Colab `L4`) | `64×64` / `4 px`, `5 ep` *(fast)* | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | — | — | — | **3** |
 | **Total** | `batch_size = 128` | **0 trained** *(12 dl)* | **12** | **4** | **3** | **0 trained** | **19 runs** |
@@ -179,12 +181,12 @@ Advance to Stage 1/Colab only after all five gates pass on FourRoom `L2`:
 | **Stage 2** *(Main 3-Seed)* | **Push-T** | Colab `L4` | Download `Uniform-256` (`42,43,44`); train `socaJEPA-96` (`43,44`) | **2** |
 | **Stage 2** *(Main 3-Seed)* | **OGBench Cube** | Colab `L4` | Download `Uniform-256` (`42,43,44`); train `socaJEPA-96` (`42,43,44`) | **3** |
 | **Stage 2** *(Main 3-Seed)* | **Visual AntMaze** | Colab `L4` | Download `Uniform-256` (`42,43,44`); train `socaJEPA-96` (`42,43,44`) | **3** |
-| **Stage 2** *(Zero-Shot OOD)* | **FourRoom + Push-T** | Kaggle `T4 x2` + Colab `T4` | Eval only on frozen checkpoints: `blue d=0..5` + multi-color `d=3, d=5` (FourRoom) & `d0..d5` (Push-T) | **0** |
+| **Stage 2** *(Zero-Shot OOD)* | **FourRoom** | Kaggle `T4 x2` | Eval only on frozen checkpoints: `blue d=0..5` + `multicolor d=1,3,5` | **0** |
 | **Grand Total** | **Kaggle `T4 x2`: 7 · Colab `L4`: 12** | | **19 trained + 12 downloaded `H-JEPA 2` = 31 evaluated models** | **19** |
 
 ### Deferred Future Work (Out of Current Compute Budget)
 
-* **Hidden-Layer `LayerNorm(2048)` + `SADL` & Photometric Background Shift:** Replacing `BatchNorm1d(2048)` with `LayerNorm(2048)` (Zhang, 2026) paired with `SADL` (Sun et al., 2026) and testing zero-shot darkened-floor OOD shifts ($\alpha \in \{0.5, 1.0\}$).
+* **Hidden-Layer `LayerNorm(2048)` + `SADL` & Photometric / Push-T Visual OOD:** Replacing `BatchNorm1d(2048)` with `LayerNorm(2048)` (Zhang, 2026) paired with `SADL` (Sun et al., 2026), testing zero-shot darkened-floor OOD shifts ($\alpha \in \{0.5, 1.0\}$), and adding visual distractors to `PushT`.
 * **Additional Hyperparameter Sweeps & Deeper Hierarchy (`H-JEPA L3`):** Fine-grained budget sweep ($m \in \{4, 12\}$), $m_{\text{rand}} = 0$ ablation, and optional `L3` confirmation on `64×64` Visual AntMaze (`73.3%` anchor) once the 19-run uniform `H-JEPA L2` study completes.
 
 ---

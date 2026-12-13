@@ -246,7 +246,11 @@ def plot_train_dashboard(run_dir: Path, out_path: Path) -> Path | None:
     if ax2_g is not None:
         ax2_g.set_ylabel("||grad||", color="#0ea5e9")
         ax2_g.tick_params(axis="y", labelcolor="#0ea5e9")
-        ax2_g.legend(frameon=False, fontsize=7, loc="upper right")
+        h1, l1 = ax.get_legend_handles_labels()
+        h2, l2 = ax2_g.get_legend_handles_labels()
+        if ax.get_legend() is not None:
+            ax.get_legend().remove()
+        ax2_g.legend(h1 + h2, l1 + l2, frameon=False, fontsize=7, ncol=2, loc="upper right")
     ax.set_title("socaJEPA Gaze & Coarse IDM Dynamics")
     ax.set_xlabel("Step")
     if not ok_g:
@@ -389,7 +393,11 @@ def plot_diagnostics_detail(run_dir: Path, out_path: Path) -> Path | None:
     if ax2_1 is not None:
         ax2_1.set_ylabel("Latent Std", color="#2563eb")
         ax2_1.tick_params(axis="y", labelcolor="#2563eb")
-        ax2_1.legend(frameon=False, fontsize=7.5, loc="center right")
+        h1, l1 = ax.get_legend_handles_labels()
+        h2, l2 = ax2_1.get_legend_handles_labels()
+        if ax.get_legend() is not None:
+            ax.get_legend().remove()
+        ax2_1.legend(h1 + h2, l1 + l2, frameon=False, fontsize=7.5, ncol=2, loc="center right")
     ax.set_title("Off-Diag Cosine Similarity & Latent Std")
     ax.set_xlabel("Step")
     ax.set_ylabel("Mean Off-Diag Cosine")
@@ -572,24 +580,43 @@ def plot_xray_and_eval(
     # Panel 2: Gaze Entity Recall & Distractor Split Rate
     ax = axes[1]
     gaze = (xray or {}).get("gaze", {})
-    if gaze:
-        g_labels = list(gaze.keys())
+    pct_keys = [
+        k
+        for k, v in gaze.items()
+        if not k.startswith("gaze_entropy_")
+        and k != "distractor_split_chance"
+        and _to_float(v) is not None
+    ]
+    if pct_keys:
+        g_labels = pct_keys
         g_vals = [float(gaze[k]) * 100.0 for k in g_labels]
         colors = ["#dc2626" if "distractor" in k else "#2563eb" for k in g_labels]
         y = list(range(len(g_labels)))
         bars = ax.barh(y, g_vals, color=colors, alpha=0.9)
         ax.set_yticks(y, [lbl.replace("_", " ") for lbl in g_labels], fontsize=8)
-        ax.set_xlim(0, 108)
+        ax.set_xlim(0, 114)
         ax.set_xlabel("Percentage (%)")
-        ax.axvline(62.5, color="#059669", linestyle="--", linewidth=1.1, label="Gate #4 target (62.5%)")
-        ax.axvline(12.5, color="#6b7280", linestyle=":", linewidth=1.1, label="Random chance (12.5%)")
-        ax.legend(frameon=False, fontsize=7.5, loc="lower right")
-        for bar in bars:
+        has_recall = any("recall" in k or "top8_mass" in k for k in g_labels)
+        if has_recall:
+            ax.axvline(62.5, color="#059669", linestyle="--", linewidth=1.1, label="Gate #4 target (62.5%)")
+            ax.axvline(12.5, color="#6b7280", linestyle=":", linewidth=1.1, label="Entity recall chance (12.5%)")
+            ax.legend(frameon=False, fontsize=7.5, loc="lower right")
+        split_chance = _to_float(gaze.get("distractor_split_chance"))
+        for idx, (bar, key) in enumerate(zip(bars, g_labels)):
             w_val = bar.get_width()
-            ax.text(w_val + 1.2, bar.get_y() + bar.get_height() / 2, f"{w_val:.1f}%", va="center", fontsize=8)
+            if key == "distractor_split_rate" and split_chance is not None:
+                ch_pct = split_chance * 100.0
+                ax.plot([ch_pct, ch_pct], [idx - 0.35, idx + 0.35], color="#111827", linewidth=1.5)
+                lbl = f"{w_val:.1f}% (chance {ch_pct:.1f}%)"
+            else:
+                lbl = f"{w_val:.1f}%"
+            ax.text(w_val + 1.2, bar.get_y() + bar.get_height() / 2, lbl, va="center", fontsize=8)
     else:
         ax.text(0.5, 0.5, "No gaze splits (Uniform baseline)", ha="center", va="center", transform=ax.transAxes)
-    ax.set_title("QuadTree Gaze Recall & Distractor Split Rate")
+    gaze_title = "QuadTree Gaze Recall & Distractor Split Rate"
+    if _to_float(gaze.get("gaze_entropy_live")) is not None:
+        gaze_title += f" (H_live={float(gaze['gaze_entropy_live']):.2f})"
+    ax.set_title(gaze_title)
 
     # Summary subtitle with SADL health, H3 STE grad, and Planning SR%
     parts = []
@@ -614,30 +641,49 @@ def plot_xray_and_eval(
 def plot_ood_distractor_curve(ood_root: Path, out_path: Path) -> Path | None:
     if not ood_root.is_dir():
         return None
-    points: list[tuple[int, float]] = []
-    for sub in sorted(ood_root.glob("eval_ood_d*")):
-        m = re.match(r"eval_ood_d(\d+)$", sub.name)
-        if not m:
-            continue
-        metrics = _load_yaml_or_json(sub / "metrics.yaml")
-        if metrics and "success_rate" in metrics:
-            points.append((int(m.group(1)), float(metrics["success_rate"])))
-    if not points:
+    series_specs = (
+        ("blue", re.compile(r"eval_ood_blue_d(\d+)$"), "Pure Blue (clutter scaling)", "#2563eb", "o"),
+        ("multicolor", re.compile(r"eval_ood_multicolor_d(\d+)$"), "Multi-Color (unseen colors)", "#dc2626", "s"),
+        ("legacy", re.compile(r"eval_ood_d(\d+)$"), "Active Distractors", "#059669", "^"),
+    )
+    collected: list[tuple[str, str, str, str, list[tuple[int, float]]]] = []
+    for tag, pattern, label, color, marker in series_specs:
+        pts: list[tuple[int, float]] = []
+        for sub in sorted(ood_root.glob("eval_ood_*")):
+            m = pattern.match(sub.name)
+            if not m:
+                continue
+            metrics = _load_yaml_or_json(sub / "metrics.yaml")
+            if metrics and "success_rate" in metrics:
+                pts.append((int(m.group(1)), float(metrics["success_rate"])))
+        if pts:
+            pts.sort(key=lambda t: t[0])
+            collected.append((tag, label, color, marker, pts))
+
+    # Prefer explicit blue/multicolor curves when present; keep legacy only as fallback.
+    has_split_modes = any(tag in ("blue", "multicolor") for tag, *_ in collected)
+    if has_split_modes:
+        collected = [c for c in collected if c[0] != "legacy"]
+    if not collected:
         return None
-    points.sort(key=lambda t: t[0])
-    ds = [p[0] for p in points]
-    srs = [p[1] for p in points]
 
     plt = _load_matplotlib()
-    fig, ax = plt.subplots(figsize=(6.8, 3.8), dpi=150)
-    ax.plot(ds, srs, marker="o", linewidth=2.0, markersize=7, color="#2563eb")
-    for d, sr in zip(ds, srs):
-        ax.annotate(f"{sr:.1f}%", (d, sr), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=9)
-    ax.set_xticks(ds)
+    fig, ax = plt.subplots(figsize=(7.2, 4.0), dpi=150)
+    all_ds: set[int] = set()
+    for _, label, color, marker, pts in collected:
+        ds = [p[0] for p in pts]
+        srs = [p[1] for p in pts]
+        all_ds.update(ds)
+        ax.plot(ds, srs, marker=marker, linewidth=2.0, markersize=7, color=color, label=label)
+        for d, sr in zip(ds, srs):
+            ax.annotate(f"{sr:.1f}%", (d, sr), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8.5, color=color)
+    ax.set_xticks(sorted(all_ds))
     ax.set_ylim(0, 108)
     ax.set_xlabel("Active Distractors (d)")
     ax.set_ylabel("Planning Success Rate (%)")
-    ax.set_title(f"Zero-Shot OOD Distractor Robustness — {ood_root.parent.name}/{ood_root.name}")
+    ax.set_title(f"Zero-Shot OOD Distractor Robustness — {ood_root.name}")
+    if len(collected) > 1:
+        ax.legend(frameon=False, fontsize=8.5, loc="best")
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, bbox_inches="tight")

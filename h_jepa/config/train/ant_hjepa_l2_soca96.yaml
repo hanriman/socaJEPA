@@ -26,5 +26,6 @@ level1:
     enabled: true
     lambda_idm: 0.1
     lambda_gaze: 0.02
+    init_motion_scale: 0.0
     score_hidden_dim: 128
     act_hidden_dim: 192

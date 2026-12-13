@@ -22,11 +22,16 @@ class RoPE(NamedTuple):
 
 
 def make_rope_periods(*, head_dim: int, base: float = 100.0, device: torch.device | str = "cpu") -> Tensor:
-    """Geometric wavelengths from 1 to ``base``: shape ``(head_dim // 4,)``, float32."""
+    """Geometric wavelengths in ``[base**(1/n_freqs), base]``: shape ``(head_dim // 4,)``, float32.
+
+    Starting at exponent ``1 / n_freqs`` avoids ``period = 1.0`` Nyquist aliasing on
+    patch-unit grids (where integer coarse centers and half-integer fine centers would
+    otherwise collapse to constant ``sin = 0, cos = ±1``).
+    """
     if head_dim % 4 != 0:
         raise ValueError(f"2D SR-RoPE requires head_dim divisible by 4, got {head_dim}")
     n_freqs = head_dim // 4
-    return base ** (torch.arange(n_freqs, device=device, dtype=torch.float32) / n_freqs)
+    return base ** (torch.arange(1, n_freqs + 1, device=device, dtype=torch.float32) / n_freqs)
 
 
 def compute_2d_rope(*, positions: Tensor, periods: Tensor, rope_scale: float = 8.0) -> RoPE:

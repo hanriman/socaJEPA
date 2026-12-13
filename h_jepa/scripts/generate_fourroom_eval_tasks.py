@@ -79,6 +79,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-attempts", type=int, default=None)
     parser.add_argument("--save-videos", action="store_true")
     parser.add_argument("--video-fps", type=int, default=10)
+    parser.add_argument(
+        "--distractor-color-mode",
+        choices=["multicolor", "blue"],
+        default="multicolor",
+        help="Distractor palette: 'multicolor' (default 5-color palette) or 'blue' (all blue [0,114,178]).",
+    )
     return parser.parse_args()
 
 
@@ -323,6 +329,8 @@ def main() -> None:
     # count is a strict prefix of the same distractor set.
     max_distractors = int(cfg.world.max_distractors)
     cfg.world.min_distractors = max_distractors
+    if args.distractor_color_mode == "blue":
+        cfg.world.distractor_colors = [[0, 114, 178]]
 
     if args.cross_n_rooms < 0 or args.cross_n_rooms > 3:
         raise ValueError("--cross-n-rooms must be in [0, 3].")
@@ -482,6 +490,7 @@ def main() -> None:
                 "rollout_budget": int(rollout_budget),
                 "num_active_distractors": int(k),
                 "max_distractors": int(max_distractors),
+                "distractor_color_mode": args.distractor_color_mode,
                 "shared_behavior_sweep": True,
                 "tasks": tasks,
                 **generation_provenance(),

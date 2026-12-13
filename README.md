@@ -11,10 +11,10 @@ See [docs/spec.md](docs/spec.md) for the complete technical specification and [d
 - **Dual-resolution frame-aligned patchification:** `8×8 = 64` coarse cells (`2×` avg-pooled) + `16×16 = 256` fine patches via shared `Conv2d` (`P = H / 16`: `P = 14` on `224×224`, `P = 4` on `64×64` AntMaze).
 - **Tiny Separate Coarse Scout & 1-Frame Gaze Head:** Decoupled 2-block Transformer (`dim = 96`, 3 heads) + FP32 per-cell MLP $g_\phi \mapsto l_t \in \mathbb{R}^{64}$ (identical forward pass for live $o_t$ and static goal $o_{\text{goal}}$).
 - **QuadTree-B Append (`96` tokens) + H1/H2/H3 Gradient Highways:**
-  - **H1 (`CoarseAttentionIDM`, $\lambda_{\text{IDM}} = 0.1$):** Attention-pooled consecutive coarse scout maps $(F_t, F_{t+1}) \mapsto a_t$ aligned strictly to Level-1 consecutive crops under `sparse_level1_encode=True`. Cells are scored on temporal change $[\Delta, |\Delta|]$ plus a learnable per-frame **relative-motion z-score prior**, which breaks the 64-way softmax dilution barrier from step 0.
+  - **H1 (`CoarseAttentionIDM`, $\lambda_{\text{IDM}} = 0.1$):** Attention-pooled consecutive coarse scout maps $(F_t, F_{t+1}) \mapsto a_t$ aligned strictly to Level-1 consecutive crops under `sparse_level1_encode=True`. Cells are scored on temporal change $[\Delta, |\Delta|]$ plus a learnable per-frame **relative-motion z-score prior** (`init = 1.0` static camera; `0.0` moving-camera AntMaze), breaking the 64-way softmax dilution barrier from step 0.
   - **H2 (`Gaze KL`, $\lambda_{\text{gaze}} = 0.02$):** Distills $\text{sg}(w_t^{\text{IDM}})$ into single-frame $\hat{w}_t = \text{softmax}(l_t)$.
-  - **H3 (`Fine-Minus-Coarse STE`):** Bit-exact native fine patches forward; world-model gradients flow into $g_\phi$ to discover stationary manipulable objects (T-block, cube, doorways).
-- **Arena-Centered Continuous SR-RoPE & `GeomPosMLP`:** Strictly FP32 continuous 2D SR-RoPE (`rope_scale = 8.0, rope_base = 100.0`) + zero-init FP32 geometry residual MLP inside a stateless 12-block ViT-Tiny with native PyTorch SDPA.
+  - **H3 (`Fine-Minus-Coarse STE`):** Bit-exact native fine patches forward using mean-centered FP32 $\tilde{p}_{t,i} = \sigma(l_{t,i} - \bar{l}_t)$; world-model gradients flow into $g_\phi$ to discover stationary manipulable objects (T-block, cube, doorways).
+- **Arena-Centered Continuous SR-RoPE & `GeomPosMLP`:** Strictly FP32 non-aliased continuous 2D SR-RoPE (`rope_scale = 8.0, rope_base = 100.0`, wavelengths `[1.33, 100.0]`) + zero-init FP32 geometry residual MLP inside a stateless 12-block ViT-Tiny with native PyTorch SDPA.
 
 ## Quickstart
 

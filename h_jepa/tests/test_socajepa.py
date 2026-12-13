@@ -640,6 +640,203 @@ def test_split_level1_soca_gaze_params_disjoint_and_complete():
         assert (len(gaze_params) > 0) == expect_gaze
 
 
+def test_h3_ste_shift_invariant_and_fp32_safe():
+    """H3 STE must remain non-zero and shift-invariant under large gaze logit offsets and AMP."""
+    torch.manual_seed(11)
+    x = torch.randn(2, 3, 64, 64)
+    m_base = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b", num_rand_splits=0, ste_enabled=True)
+    m_pos = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b", num_rand_splits=0, ste_enabled=True)
+    m_neg = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b", num_rand_splits=0, ste_enabled=True)
+    m_pos.load_state_dict(m_base.state_dict())
+    m_neg.load_state_dict(m_base.state_dict())
+    with torch.no_grad():
+        m_pos.tokenizer.gaze_head.net[-1].bias.add_(50.0)
+        m_neg.tokenizer.gaze_head.net[-1].bias.sub_(50.0)
+
+    out_b = m_base(x)
+    out_p = m_pos(x)
+    out_n = m_neg(x)
+    assert torch.equal(out_b.split_indices, out_p.split_indices)
+    assert torch.allclose(out_b.last_hidden_state, out_p.last_hidden_state, atol=1e-6)
+    assert torch.allclose(out_b.last_hidden_state, out_n.last_hidden_state, atol=1e-6)
+
+    out_b.last_hidden_state[:, 0].pow(2).mean().backward()
+    out_p.last_hidden_state[:, 0].pow(2).mean().backward()
+    out_n.last_hidden_state[:, 0].pow(2).mean().backward()
+
+    g_b = m_base.tokenizer.gaze_head.net[-1].weight.grad
+    g_p = m_pos.tokenizer.gaze_head.net[-1].weight.grad
+    g_n = m_neg.tokenizer.gaze_head.net[-1].weight.grad
+    assert g_b is not None and torch.isfinite(g_b).all() and float(g_b.abs().sum()) > 0.0
+    assert torch.allclose(g_b, g_p, rtol=1e-4, atol=1e-6)
+    assert torch.allclose(g_b, g_n, rtol=1e-4, atol=1e-6)
+
+    m_base.zero_grad()
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out_amp = m_base(x)
+        loss_amp = out_amp.last_hidden_state[:, 0].pow(2).mean()
+    loss_amp.backward()
+    g_amp = m_base.tokenizer.gaze_head.net[-1].weight.grad
+    assert g_amp is not None and torch.isfinite(g_amp).all() and float(g_amp.abs().sum()) > 0.0
+
+
+def test_random_split_eval_determinism_and_frame_diversity():
+    """Random-Split-96 must be deterministic in eval() while varying across distinct frames."""
+    torch.manual_seed(3)
+    model = SocaViT(size="tiny", image_size=64, patch_size=4, mode="random_split", num_splits=8)
+    model.eval()
+    x = torch.randn(4, 3, 64, 64)
+    out1 = model(x)
+    out2 = model(x)
+    assert torch.equal(out1.split_indices, out2.split_indices)
+    assert torch.allclose(out1.last_hidden_state, out2.last_hidden_state, atol=1e-6)
+
+    out_single = model(x[1:2])
+    assert torch.equal(out_single.split_indices[0], out1.split_indices[1])
+    assert torch.allclose(out_single.last_hidden_state[0], out1.last_hidden_state[1], atol=1e-5)
+    assert not torch.equal(out1.split_indices[0], out1.split_indices[1])
+
+
+def test_rope_all_frequency_bands_non_aliased():
+    """Every SR-RoPE frequency band must vary spatially on both coarse and fine grids (no period=1 alias)."""
+    periods = make_rope_periods(head_dim=64, base=100.0)
+    assert float(periods.min()) > 1.01
+    assert torch.isclose(periods[-1], torch.tensor(100.0), atol=1e-5)
+
+    coarse_geom, fine_geom = build_quadtree_grid_geometry(8)
+    for pos in (coarse_geom[None, :, :2], fine_geom.reshape(1, 256, 3)[..., :2]):
+        rope = compute_2d_rope(positions=pos, periods=periods, rope_scale=8.0)
+        assert (rope.sin[0, 0].std(dim=0) > 1e-3).all()
+        assert (rope.cos[0, 0].std(dim=0) > 1e-3).all()
+
+
+def test_socavit_conv2d_init_and_antmaze_zero_motion_prior():
+    """Verify Conv2d std=0.02 init, AntMaze init_motion_scale=0.0, and lambda_idm=0 DDP guard."""
+    m = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b")
+    for conv in (m.tokenizer.patch_proj, m.tokenizer.scout.patch_embed):
+        assert float(conv.weight.std()) < 0.05
+        assert float(conv.bias.abs().max()) == 0.0
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(config_name="ant_hjepa_l2_soca96")
+    wm, _ = create_world_model(cfg)
+    assert float(wm.get_level(1).coarse_idm.motion_scale.item()) == 0.0
+
+    bad_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    bad_cfg.level1.coarse_idm.lambda_idm = 0.0
+    bad_cfg.level1.coarse_idm.lambda_gaze = 0.02
+    with pytest.raises(ValueError, match="lambda_idm > 0"):
+        create_world_model(bad_cfg)
+
+
+def test_revert_sync_batchnorm_portable():
+    """_revert_sync_batchnorm must convert SyncBatchNorm to BatchNorm1d with preserved stats."""
+    from utils import _revert_sync_batchnorm
+
+    mod = torch.nn.Sequential(
+        torch.nn.Linear(8, 16),
+        torch.nn.SyncBatchNorm(16),
+        torch.nn.GELU(),
+    )
+    with torch.no_grad():
+        mod[1].weight.fill_(1.7)
+        mod[1].bias.fill_(-0.3)
+        mod[1].running_mean.fill_(0.25)
+        mod[1].running_var.fill_(2.5)
+    portable = _revert_sync_batchnorm(mod)
+    assert not any(isinstance(sub, torch.nn.SyncBatchNorm) for sub in portable.modules())
+    assert isinstance(portable[1], torch.nn.BatchNorm1d)
+    assert torch.allclose(portable[1].weight, mod[1].weight)
+    assert torch.allclose(portable[1].running_var, mod[1].running_var)
+    portable.train()
+    y = portable(torch.randn(4, 8))
+    assert y.shape == (4, 16) and torch.isfinite(y).all()
+
+
+def test_probe_latents_standardized_ridge_nan_and_multi_distractor():
+    """Ridge R^2 must be feature-scale invariant & NaN-safe; distractor metrics must handle d=0..5."""
+    import numpy as np
+    from scripts.probe_latents import (
+        _compute_distractor_gaze_metrics,
+        _compute_gaze_distribution_stats,
+        _ridge_groupkfold_r2,
+    )
+
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(100, 16))
+    w_true = rng.normal(size=(16, 2))
+    y = x @ w_true + 0.05 * rng.normal(size=(100, 2))
+    groups = np.repeat(np.arange(10), 10)
+
+    r2_base = _ridge_groupkfold_r2(x, y, groups)
+    r2_scaled = _ridge_groupkfold_r2(x * 100.0, y, groups)
+    assert r2_base > 0.9
+    assert abs(r2_base - r2_scaled) < 1e-5
+
+    y_nan = y.copy()
+    y_nan[:10] = np.nan
+    r2_nan = _ridge_groupkfold_r2(x, y_nan, groups)
+    assert np.isfinite(r2_nan) and r2_nan > 0.9
+
+    # Multi-distractor gaze metrics: d=0 empty, d=1 chance=1/64, d=3 multi-slot with NaNs.
+    splits = np.tile(np.arange(8), (4, 1))
+    d0 = np.full((4, 5, 2), np.nan)
+    assert _compute_distractor_gaze_metrics(splits, d0) == {}
+
+    d3 = np.full((4, 5, 2), np.nan)
+    d3[:, 0] = [10.0, 10.0]   # cell 0 (hit)
+    d3[:, 1] = [40.0, 10.0]   # cell 1 (hit)
+    d3[:, 2] = [200.0, 200.0] # cell 63 (miss)
+    m3 = _compute_distractor_gaze_metrics(splits, d3)
+    assert abs(m3["distractor_split_rate"] - (2.0 / 8.0)) < 1e-4
+    assert abs(m3["distractor_split_chance"] - (3.0 / 64.0)) < 1e-4
+    assert m3["distractor_recall_any"] == 1.0
+
+    ent, mass = _compute_gaze_distribution_stats(np.zeros((4, 64)))
+    assert abs(ent - float(np.log(64))) < 1e-3
+    assert abs(mass - (8.0 / 64.0)) < 1e-4
+
+
+def test_fourroom_ood_config_and_dual_curve_plot(tmp_path):
+    """fourroom_l2 accepts world.distractor_colors and plot_ood_distractor_curve plots blue vs multicolor."""
+    pytest.importorskip("matplotlib")
+    from scripts.plot_notebook_summary import plot_ood_distractor_curve, plot_xray_and_eval
+
+    _register_eval_resolver()
+    eval_dir = str((HJEPA_DIR / "config" / "eval").resolve())
+    with initialize_config_dir(version_base=None, config_dir=eval_dir):
+        cfg = compose(config_name="fourroom_l2", overrides=["world.distractor_colors=[[0,114,178]]"])
+    assert OmegaConf.to_container(cfg.world.distractor_colors) == [[0, 114, 178]]
+
+    for mode, vals in (("blue", ((0, 88.0), (1, 82.0), (3, 78.0))), ("multicolor", ((1, 82.0), (3, 72.0)))):
+        for d, sr in vals:
+            d_dir = tmp_path / f"eval_ood_{mode}_d{d}"
+            d_dir.mkdir(parents=True)
+            (d_dir / "metrics.yaml").write_text(f"success_rate: {sr}\n")
+    out_ood = plot_ood_distractor_curve(tmp_path, tmp_path / "ood_dual.png")
+    assert out_ood is not None and out_ood.stat().st_size > 1000
+
+    import json
+    xray_p = tmp_path / "xray.json"
+    xray_p.write_text(json.dumps({
+        "health": {"erank_h": 40.0, "erank_z": 45.0, "f_h": 0.8, "status": "N"},
+        "probe_r2": {"xy_pre": 0.9, "xy_post": 0.88},
+        "gaze": {
+            "gaze_entropy_live": 1.3,
+            "top8_mass_live": 0.92,
+            "agent_recall_live_exact": 0.95,
+            "distractor_split_rate": 0.01,
+            "distractor_split_chance": 0.0156,
+            "distractor_recall_any": 0.08,
+        },
+        "h3_ste_grad_norm": 1e-4,
+    }))
+    out_xray = plot_xray_and_eval(xray_p, None, tmp_path / "xray_dual.png")
+    assert out_xray is not None and out_xray.stat().st_size > 1000
+
+
 
 
 

@@ -1,3 +1,4 @@
+import copy
 import logging
 import threading
 import torch
@@ -137,6 +138,41 @@ class DebugArtifactCleanupCallback(Callback):
         self._cleanup_once()
 
 
+def _revert_sync_batchnorm(module: torch.nn.Module) -> torch.nn.Module:
+    """Return a CPU copy with any ``SyncBatchNorm`` converted to portable ``BatchNorm1d``."""
+    has_sync = any(isinstance(m, torch.nn.SyncBatchNorm) for m in module.modules())
+    if not has_sync:
+        return module
+
+    cloned = copy.deepcopy(module).cpu()
+
+    def _replace(parent: torch.nn.Module) -> None:
+        for name, child in list(parent.named_children()):
+            if isinstance(child, torch.nn.SyncBatchNorm):
+                bn = torch.nn.BatchNorm1d(
+                    num_features=child.num_features,
+                    eps=child.eps,
+                    momentum=child.momentum,
+                    affine=child.affine,
+                    track_running_stats=child.track_running_stats,
+                )
+                with torch.no_grad():
+                    if child.affine:
+                        bn.weight.copy_(child.weight.detach().cpu())
+                        bn.bias.copy_(child.bias.detach().cpu())
+                    if child.track_running_stats:
+                        bn.running_mean.copy_(child.running_mean.detach().cpu())
+                        bn.running_var.copy_(child.running_var.detach().cpu())
+                        bn.num_batches_tracked.copy_(child.num_batches_tracked.detach().cpu())
+                bn.train(child.training)
+                setattr(parent, name, bn)
+            else:
+                _replace(child)
+
+    _replace(cloned)
+    return cloned
+
+
 class ModelObjectCallBack(Callback):
     """Save the model object periodically and when training finishes."""
 
@@ -153,7 +189,7 @@ class ModelObjectCallBack(Callback):
         if self._saved_final or not trainer.is_global_zero:
             return
         path = self.dirpath / f'{self.filename}_object.ckpt'
-        torch.save(pl_module.model, path)
+        torch.save(_revert_sync_batchnorm(pl_module.model), path)
         self._saved_final = True
         logging.info(f'Saved final world model to {path}')
 
@@ -163,7 +199,7 @@ class ModelObjectCallBack(Callback):
         epoch = trainer.current_epoch + 1
         if epoch % self.epoch_interval == 0:
             path = self.dirpath / f'{self.filename}_epoch_{epoch}_object.ckpt'
-            torch.save(pl_module.model, path)
+            torch.save(_revert_sync_batchnorm(pl_module.model), path)
             logging.info(f'Saved world model to {path}')
         if epoch == trainer.max_epochs:
             self._save_final(trainer, pl_module)

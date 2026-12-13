@@ -4,6 +4,52 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-13 — Full Repository Audit & Validity Remediation (Pre-Stage-0 Hardening)
+
+### Audit Findings & Fixes Implemented
+1. **H3 STE Logit Saturation & FP16 Arithmetic ([tokenizer.py](../h_jepa/models/socajepa/tokenizer.py)):**
+   - **Root cause:** H2 `F.log_softmax(l_t)` is shift-invariant, driving non-agent cells (including stationary T-block/cube) down to $l_i - l_{\text{agent}} \approx -7$ where raw `torch.sigmoid(l_t)` saturates ($\sigma' \to 0$) — explaining the `10×` drop in `h3_ste_grad_norm` (`7.14e-5 -> 7.80e-6`) in Smoke Test #2 — and `ste_zero` was cast to FP16 before backward reduction.
+   - **Fix:** Mean-centered `gaze_logits` per frame (`l_f - l_f.mean(dim=-1, keepdim=True)`) prior to `sigmoid` and executed the entire STE bridge strictly in FP32 inside `disable_autocast`.
+2. **Non-Deterministic `Random-Split-96` Eval ([tokenizer.py](../h_jepa/models/socajepa/tokenizer.py)):**
+   - **Root cause:** `mode="random_split"` called unseeded `torch.rand()` even in `.eval()`, giving static `o_goal` a different random mask on every MPC replanning step.
+   - **Fix:** Added fixed-seed content-hashed per-frame scores in `.eval()` so static `o_goal` is bit-exact deterministic while distinct frames receive distinct splits.
+3. **SR-RoPE Nyquist Aliasing & `Conv2d` Initialization ([rope.py](../h_jepa/models/socajepa/rope.py), [vit.py](../h_jepa/models/socajepa/vit.py)):**
+   - **Fix:** Updated `make_rope_periods` to `arange(1, n_freqs + 1) / n_freqs` (`[1.33, 100.0]` instead of `per_f[0] = 1.0`, which aliased coarse cells to `+1` and fine patches to `-1`) and initialized `SocaViT` `nn.Conv2d` stems with `trunc_normal_(std=0.02)`.
+4. **Moving-Camera AntMaze Prior, DDP Guard & Portable Checkpoints ([hjepa_utils.py](../h_jepa/hjepa_utils.py), [ant_hjepa_l2_soca96.yaml](../h_jepa/config/train/ant_hjepa_l2_soca96.yaml), [utils.py](../h_jepa/utils.py)):**
+   - **Fix:** Set `init_motion_scale: 0.0` for Visual AntMaze (`camera_name: back`), raised `ValueError` if `lambda_idm == 0` with `lambda_gaze > 0`, and reverted `nn.SyncBatchNorm` -> `BatchNorm1d` before saving `*_object.ckpt`.
+5. **Probing & Dashboard Metric Validity ([probe_latents.py](../h_jepa/scripts/probe_latents.py), [plot_notebook_summary.py](../h_jepa/scripts/plot_notebook_summary.py)):**
+   - **Fix:** Fold-standardized & NaN-filtered `_ridge_groupkfold_r2`, read exact terminal `goal_idx = off + length - 1`, loaded normalized `proprio` for AntMaze `FusionEncoder` probing, disabled geometrically invalid global-xy recall on AntMaze/Cube (adding camera-agnostic `gaze_entropy` / `top8_mass`), aggregated `distractor_split_rate` across all active distractors with exact `d/64` chance + `distractor_recall_any`, and fixed `plot_xray_and_eval` / `plot_ood_distractor_curve`.
+6. **FourRoom Blue vs. Multi-Color OOD Protocol ([generate_fourroom_eval_tasks.py](../h_jepa/scripts/generate_fourroom_eval_tasks.py), [fourroom_l2.yaml](../h_jepa/config/eval/fourroom_l2.yaml), [fourroom_soca_ood_eval.ipynb](../notebooks/kaggle/fourroom_soca_ood_eval.ipynb)):**
+   - **Fix:** Separated `blue` (`world.distractor_colors=[[0,114,178]]`) vs. `multicolor` OOD sweeps under non-colliding stems (`fourroom_tp35_ood_{blue,multicolor}_*`) and writable `OUTPUT_DIR` paths. Also replaced bare `subprocess.run` in [pusht_10k_smoke_test.ipynb](../notebooks/kaggle/test/pusht_10k_smoke_test.ipynb) with `run_cmd`.
+7. **Sync & Verification:** Synchronized [spec.md](spec.md) and [README.md](../README.md); added 7 regression tests in [test_socajepa.py](../h_jepa/tests/test_socajepa.py) (`42/42` pytest tests passing; `8/8` notebooks AST-validated).
+
+---
+
+## 2026-12-13 — FourRoom Mini Smoke Test #2 (`69b05af`): Gate #4 Crushed (`99.2%` Live / `100%` Goal Recall) & Uniform-256 Baseline Calibration
+
+### Empirical Results (`outputs/kaggle/fourroom/socaJEPA_test_fourroom_mini_fourroom_hjepa_l2_soca96_s42_20261212_172922`)
+Decoupling `(scout, gaze_head, coarse_idm)` into `"level1_soca_gaze"` (`lr=1e-3`, isolated `clip_grad_norm_=1.0`) completely unlocked H1→H2 distillation and emergent agent lock-on:
+
+| Metric | Previous Run (`9cecac9`) | This Run (`69b05af`) | Target / Status |
+| :--- | :---: | :---: | :--- |
+| **`agent_recall_live_exact` / `r1`** | `16.5%` / `62.4%` | **`99.2%` / `99.9%`** | **Gate #4 PASS** (`> 62.5%`) |
+| **`agent_recall_goal_exact` / `r1`** | `23.3%` / `70.0%` | **`100.0%` / `100.0%`** | **Gate #4 PASS** (`> 62.5%`) |
+| **`distractor_split_rate`** | `1.74%` | **`0.84%`** | Strong distractor suppression |
+| **`gaze_entropy_level1` $H(q)$** | `4.158` (stuck at $\ln 64$) | **`~1.2–1.5`** | Cleanly distills IDM (`max(w) ≈ 0.88`) |
+| **`xy` Ridge $R^2$ (`pre` / `post`)** | `0.004` / `-0.117` | **`0.258` / `0.212`** | Climbing sharply once splits track agent |
+| **SADL Health (`status`, `f_H`, `erank`)** | `O`, `f_H=0.004`, `15.1/20.6` | `O`, `f_H=0.005`, `16.6/28.6` | **Open — calibrate vs. official `Uniform-256`** |
+| **5-Task Planning SR (`eval_smoke`)** | `0.0%` (`0/5`) | `0.0%` (`0/5`) | Expected at 3.9% of full training (`2.1k` steps) |
+| **Peak VRAM / Step Speed (`T4 x2`)** | `5.03 GB` / `765 ms` | **`4.96 GB` / `635 ms`** | **Gate #1 PASS** (flat across all 3 epochs) |
+
+### Key Observations & Next Step
+1. **Qualitative Overlays (`*_gaze_heatmap.png`, `*_splits.png`):** Single-frame `GazeHead` allocates `77–97%` of probability mass onto the red agent cell on both live $o_t$ and static goal $o_{\text{goal}}$ frames (ignoring the blue distractor), with remaining fine splits covering the central wall/doorway cross.
+2. **Gate #3 (`SADL status = "O"`, `f_H = 0.005`, `cos_H = 0.995`) Must Be Calibrated Against Official `Uniform-256`:** Because upstream `H-JEPA 2` uses `BatchNorm1d(2048)` heads on an uncentered ViT `[CLS]` token, official `Uniform-256` itself may exhibit `status = "O"` (`f_H ≈ 0`) even at `81.3%` planning SR.
+3. **Notebook & Plot Updates:**
+   - Added a **Baseline Calibration (`Uniform-256` X-Ray & Optional Planning Eval)** cell plus `RUN_BASELINE_XRAY`, `RUN_BASELINE_PLANNING_EVAL`, `BASELINE_NUM_EVAL`, and `SKIP_TRAINING` toggles to [fourroom_stage0_gate.ipynb](../notebooks/kaggle/fourroom_stage0_gate.ipynb) so we can probe official `H-JEPA 2` (`Uniform-256` seed `42`) before launching the 8.8h full Stage-0 training run.
+   - Merged overlapping `twinx` legends in [plot_notebook_summary.py](../h_jepa/scripts/plot_notebook_summary.py) (`plot_train_dashboard` and `plot_diagnostics_detail`).
+
+---
+
 ## 2026-12-12 — 3-Epoch FourRoom Mini Smoke Test (`5.03 GB` Flat VRAM) & Decoupled `soca_gaze` Param Group / Clipping Fix
 
 ### Empirical Results (`outputs/kaggle/fourroom/socaJEPA_test_fourroom_mini_fourroom_hjepa_l2_soca96_s42_20261212_153251`)
@@ -213,10 +259,10 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ## Stage-0 Go/No-Go Gate Checklist (FourRoom `L2`, Kaggle `T4 x2`, Seed `42`)
 
-- [ ] **Gate 1 — Efficiency Win:** `socaJEPA-96` lower peak VRAM & faster ms/step than `Uniform-256` at matched batch size on `T4` *(CPU verified: `1.231` vs `3.395` GFLOPs = `2.76×` lower)*.
-- [ ] **Gate 2 — Dual Gradient Flow:** Both H1/H2 (`IDM -> KL`) and H3 (`STE`, checked with `lambda_gaze=0`) non-zero & finite *(unit-tested on CPU)*.
-- [ ] **Gate 3 — Healthy Latents:** Read-only SADL `status == N` (`f_H >= 0.5`, high `erank(H)`, zero collapse).
-- [ ] **Gate 4 — Emergent Lock-On:** Agent cell recall `> 62.5%` on live `o_t` and single-frame `o_goal`.
+- [x] **Gate 1 — Efficiency Win:** `socaJEPA-96` lower peak VRAM & faster ms/step than `Uniform-256` at matched batch size on `T4` *(T4 `bs=64 fp16`: `4.66` vs `9.59 GB` = `-51.4%` VRAM, `400.5` vs `609.3 ms/step` = `1.52×` faster, `1.231` vs `3.395` GFLOPs = `2.76×` lower)*.
+- [x] **Gate 2 — Dual Gradient Flow:** Both H1/H2 (`IDM -> KL`) and H3 (`STE`, checked with `lambda_gaze=0`) non-zero & finite *(T4 mini run verified: H1/H2 `||g gaze||` / `||g scout||` active with `gaze_kl` dropping `3.2 -> 1.3`, H3 STE `||grad|| = 7.80e-6 > 0`)*.
+- [ ] **Gate 3 — Healthy Latents:** Read-only SADL `status == N` (`f_H >= 0.5`, high `erank(H)`, zero collapse) *(pending official `Uniform-256` X-ray calibration; mini run gave `status=O, f_H=0.005, erank(Z)=28.6`)*.
+- [x] **Gate 4 — Emergent Lock-On:** Agent cell recall `> 62.5%` on live `o_t` and single-frame `o_goal` *(T4 mini run verified: **`99.2%` live exact / `100.0%` goal exact**, `0.84%` distractor split rate)*.
 - [ ] **Gate 5 — Planning Integrity:** Beats `Uniform-64` & `Random-Split-96`, competitive with downloaded `Uniform-256` (`81.3 ± 6.7%`).
 
 ---

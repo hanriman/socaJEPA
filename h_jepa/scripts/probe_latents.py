@@ -29,6 +29,7 @@ for p in (str(REPO_ROOT), str(HJEPA_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from data import NORMALIZER_ARTIFACT_FILENAME, load_normalizer_artifact
 from models.socajepa import SocaViT, compute_representation_health
 
 IMAGENET_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
@@ -50,28 +51,38 @@ def _normalize_pixels(imgs: torch.Tensor) -> torch.Tensor:
 def _ridge_groupkfold_r2(
     x: np.ndarray, y: np.ndarray, groups: np.ndarray, n_splits: int = 5, alpha: float = 1.0
 ) -> float:
-    """Episode-disjoint K-fold Ridge R^2 (closed-form normal equations, zero sklearn dependency)."""
-    unique_groups = np.unique(groups)
+    """Episode-disjoint K-fold standardized Ridge R^2 (NaN-safe, zero sklearn dependency)."""
+    x64 = np.asarray(x, dtype=np.float64)
+    y64 = np.asarray(y, dtype=np.float64)
+    if y64.ndim == 1:
+        y64 = y64[:, None]
+    groups_arr = np.asarray(groups)
+    valid = np.isfinite(x64).all(axis=1) & np.isfinite(y64).all(axis=1)
+    x64 = x64[valid]
+    y64 = y64[valid]
+    groups_arr = groups_arr[valid]
+
+    unique_groups = np.unique(groups_arr)
     k = min(n_splits, len(unique_groups))
-    if k < 2:
+    if k < 2 or len(x64) < 2:
         return float("nan")
     folds = np.array_split(unique_groups, k)
-    preds = np.zeros_like(y, dtype=np.float64)
-    y64 = y.astype(np.float64)
-    x64 = x.astype(np.float64)
+    preds = np.zeros_like(y64, dtype=np.float64)
 
     for fold_g in folds:
-        val_mask = np.isin(groups, fold_g)
+        val_mask = np.isin(groups_arr, fold_g)
         tr_mask = ~val_mask
         x_tr, y_tr = x64[tr_mask], y64[tr_mask]
         x_va = x64[val_mask]
         x_mu = x_tr.mean(axis=0, keepdims=True)
+        x_sd = np.maximum(x_tr.std(axis=0, keepdims=True), 1e-6)
         y_mu = y_tr.mean(axis=0, keepdims=True)
-        xc = x_tr - x_mu
+        xc = (x_tr - x_mu) / x_sd
+        x_va_c = (x_va - x_mu) / x_sd
         yc = y_tr - y_mu
         d = xc.shape[1]
         w = np.linalg.solve(xc.T @ xc + alpha * np.eye(d), xc.T @ yc)
-        preds[val_mask] = (x_va - x_mu) @ w + y_mu
+        preds[val_mask] = x_va_c @ w + y_mu
 
     ss_res = np.sum((y64 - preds) ** 2)
     ss_tot = np.sum((y64 - y64.mean(axis=0, keepdims=True)) ** 2)
@@ -108,6 +119,55 @@ def _cell_recall(split_idx: np.ndarray, target_cells: np.ndarray, radius: int = 
     return float(hit.any(axis=1).mean())
 
 
+def _compute_gaze_distribution_stats(gaze_logits: np.ndarray, num_splits: int = 8) -> tuple[float, float]:
+    """Return mean Shannon entropy (nats) and top-m softmax mass from ``(N, C)`` gaze logits."""
+    z = gaze_logits.astype(np.float64)
+    z = z - np.max(z, axis=-1, keepdims=True)
+    exp_z = np.exp(z)
+    probs = exp_z / np.maximum(exp_z.sum(axis=-1, keepdims=True), 1e-12)
+    entropy = -(probs * np.log(np.clip(probs, 1e-12, 1.0))).sum(axis=-1).mean()
+    k = min(int(num_splits), probs.shape[1])
+    top_mass = np.sort(probs, axis=-1)[:, -k:].sum(axis=-1).mean()
+    return round(float(entropy), 4), round(float(top_mass), 4)
+
+
+def _compute_distractor_gaze_metrics(
+    split_idx: np.ndarray,
+    distractor_xy: np.ndarray,
+    *,
+    env: str = "fourroom",
+    grid: int = 8,
+) -> dict[str, float]:
+    """Compute multi-distractor split rate, exact d/64 chance baseline, and any-distractor recall."""
+    dxy = np.asarray(distractor_xy, dtype=np.float64)
+    if dxy.ndim == 2:
+        dxy = dxy[:, None, :]
+
+    split_rates: list[float] = []
+    chances: list[float] = []
+    recalls: list[float] = []
+    m = float(split_idx.shape[1])
+    num_cells = float(grid * grid)
+
+    for n in range(dxy.shape[0]):
+        valid = np.isfinite(dxy[n]).all(axis=-1)
+        if not valid.any():
+            continue
+        cells = np.unique(_xy_to_coarse_cell(dxy[n, valid], env, coarse_grid=grid))
+        in_cells = np.isin(split_idx[n], cells)
+        split_rates.append(float(in_cells.sum()) / m)
+        chances.append(float(len(cells)) / num_cells)
+        recalls.append(float(in_cells.any()))
+
+    if not split_rates:
+        return {}
+    return {
+        "distractor_split_rate": round(float(np.mean(split_rates)), 4),
+        "distractor_split_chance": round(float(np.mean(chances)), 4),
+        "distractor_recall_any": round(float(np.mean(recalls)), 4),
+    }
+
+
 def _find_soca_vit(wm) -> SocaViT | None:
     for m in wm.get_level(1).modules():
         if isinstance(m, SocaViT):
@@ -115,22 +175,37 @@ def _find_soca_vit(wm) -> SocaViT | None:
     return None
 
 
-def _encode_pixel_batch(l1, batch_px: torch.Tensor) -> dict[str, torch.Tensor]:
-    """Encode a batch of pixel frames ``(B, 3, H, W)`` for both ProjectedEncoder and FusionEncoder."""
-    info = {"pixels": batch_px.unsqueeze(1)}
+def _encode_pixel_batch(
+    l1,
+    batch_px: torch.Tensor,
+    batch_proprio: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor | None]:
+    """Encode a batch of frames ``(B, 3, H, W)`` for ProjectedEncoder or FusionEncoder."""
+    info: dict[str, torch.Tensor] = {"pixels": batch_px.unsqueeze(1)}
     if hasattr(l1.encoder, "pixel_encoder"):
-        # AntMaze FusionEncoder: run pixel_encoder directly when proprio is absent.
+        if batch_proprio is not None:
+            info["proprio"] = batch_proprio.unsqueeze(1)
+            out = l1.encode(info, key="pixels")
+            return {
+                "embed": out["embed_0"].squeeze(1),
+                "pre_proj": out.get("pre_proj_0", out["embed_0"]).squeeze(1),
+                "split_indices": out["split_indices_0"].squeeze(1) if "split_indices_0" in out else None,
+                "gaze_logits": out["gaze_logits_0"].squeeze(1) if "gaze_logits_0" in out else None,
+            }
+        # Fallback when proprio is absent (e.g. unit tests without normalizer/proprio).
         enc_out = l1.encoder.pixel_encoder.encode_info(info, key="pixels", allow_cls_token=True)
         return {
             "embed": enc_out["embed"],
             "pre_proj": enc_out.get("pre_proj", enc_out["embed"]),
             "split_indices": enc_out.get("split_indices"),
+            "gaze_logits": enc_out.get("gaze_logits"),
         }
     out = l1.encode(info, key="pixels")
     return {
         "embed": out["embed_0"].squeeze(1),
         "pre_proj": out.get("pre_proj_0", out["embed_0"]).squeeze(1),
         "split_indices": out["split_indices_0"].squeeze(1) if "split_indices_0" in out else None,
+        "gaze_logits": out["gaze_logits_0"].squeeze(1) if "gaze_logits_0" in out else None,
     }
 
 
@@ -181,13 +256,26 @@ def evaluate_checkpoint(
     wm.eval()
     l1 = wm.get_level(1)
 
+    proprio_stats = None
+    if env == "ant" and hasattr(l1.encoder, "pixel_encoder"):
+        norm_path = ckpt_path.parent / NORMALIZER_ARTIFACT_FILENAME
+        if norm_path.is_file():
+            artifact = load_normalizer_artifact(norm_path)
+            if "proprio" in artifact.get("stats", {}):
+                proprio_stats = artifact["stats"]["proprio"]
+        if proprio_stats is None:
+            print(
+                f"[probe_latents] Warning: {norm_path} missing 'proprio' stats; probing AntMaze pixel_encoder only.",
+                file=sys.stderr,
+            )
+
     with h5py.File(h5_path, "r") as f:
         ep_len = f["ep_len"][:]
         ep_offset = f["ep_offset"][:]
         n_eps = min(int(max_episodes), len(ep_len))
         keys = set(f.keys())
 
-        pixels_list, group_list = [], []
+        pixels_list, group_list, proprio_list, goal_proprio_list = [], [], [], []
         target_cols = [
             c
             for c in ("xy", "agent_xy", "block_xy", "block_ori", "block_pos", "effector_pos", "distractor0_xy")
@@ -195,6 +283,10 @@ def evaluate_checkpoint(
         ]
         extract_pusht_state = env == "pusht" and "state" in keys and ("agent_xy" not in keys or "block_xy" not in keys)
         extract_cube_obs = env == "cube" and "observation" in keys and ("block_pos" not in keys or "effector_pos" not in keys)
+        extract_ant_proprio = proprio_stats is not None and "qpos" in keys and "qvel" in keys
+        distractor_slot_cols = [f"distractor{i}_xy" for i in range(5) if f"distractor{i}_xy" in keys]
+        has_distractor_xy = env == "fourroom" and ("distractor_xy" in keys or len(distractor_slot_cols) > 0)
+        distractor_all_list = []
         all_target_names = list(target_cols)
         if extract_pusht_state:
             for extra in ("agent_xy", "block_xy"):
@@ -213,61 +305,107 @@ def evaluate_checkpoint(
             idxs = list(range(off, off + length, frameskip))
             if not idxs:
                 continue
+            goal_idx = off + length - 1
             ep_px = np.stack([f["pixels"][i] for i in idxs], axis=0)
             if ep_px.ndim == 4 and ep_px.shape[-1] == 3:
                 ep_px = np.transpose(ep_px, (0, 3, 1, 2))
             pixels_list.append(ep_px)
             group_list.append(np.full(len(idxs), ep, dtype=np.int64))
+
+            g_px = f["pixels"][goal_idx : goal_idx + 1]
+            if g_px.ndim == 4 and g_px.shape[-1] == 3:
+                g_px = np.transpose(g_px, (0, 3, 1, 2))
+            goal_pixels.append(g_px)
+
             for c in target_cols:
                 arr = np.stack([f[c][i] for i in idxs], axis=0)
                 if arr.ndim == 1:
                     arr = arr[:, None]
                 targets[c].append(arr)
-                goal_targets[c].append(arr[-1:])
+                g_arr = np.asarray(f[c][goal_idx : goal_idx + 1])
+                if g_arr.ndim == 1:
+                    g_arr = g_arr[:, None]
+                goal_targets[c].append(g_arr)
             if extract_pusht_state:
                 st = np.stack([f["state"][i] for i in idxs], axis=0)
+                g_st = np.asarray(f["state"][goal_idx : goal_idx + 1])
                 if "agent_xy" not in target_cols:
                     targets["agent_xy"].append(st[:, 0:2])
-                    goal_targets["agent_xy"].append(st[-1:, 0:2])
+                    goal_targets["agent_xy"].append(g_st[:, 0:2])
                 if "block_xy" not in target_cols:
                     targets["block_xy"].append(st[:, 2:4])
-                    goal_targets["block_xy"].append(st[-1:, 2:4])
+                    goal_targets["block_xy"].append(g_st[:, 2:4])
             if extract_cube_obs:
                 obs = np.stack([f["observation"][i] for i in idxs], axis=0)
+                g_obs = np.asarray(f["observation"][goal_idx : goal_idx + 1])
                 if "block_pos" not in target_cols:
                     targets["block_pos"].append(obs[:, 19:22])
-                    goal_targets["block_pos"].append(obs[-1:, 19:22])
+                    goal_targets["block_pos"].append(g_obs[:, 19:22])
                 if "effector_pos" not in target_cols:
                     targets["effector_pos"].append(obs[:, 12:15])
-                    goal_targets["effector_pos"].append(obs[-1:, 12:15])
+                    goal_targets["effector_pos"].append(g_obs[:, 12:15])
                 if "block_ori" not in target_cols:
                     targets["block_ori"].append(obs[:, 22:28])
-                    goal_targets["block_ori"].append(obs[-1:, 22:28])
-            goal_pixels.append(ep_px[-1:])
+                    goal_targets["block_ori"].append(g_obs[:, 22:28])
+            if extract_ant_proprio:
+                qp = np.stack([f["qpos"][i] for i in idxs], axis=0)
+                qv = np.stack([f["qvel"][i] for i in idxs], axis=0)
+                proprio_list.append(np.concatenate([qp[:, 2:], qv], axis=-1).astype(np.float32))
+                g_qp = np.asarray(f["qpos"][goal_idx : goal_idx + 1])
+                g_qv = np.asarray(f["qvel"][goal_idx : goal_idx + 1])
+                goal_proprio_list.append(np.concatenate([g_qp[:, 2:], g_qv], axis=-1).astype(np.float32))
+            if has_distractor_xy:
+                if "distractor_xy" in keys:
+                    d_arr = np.stack([f["distractor_xy"][i] for i in idxs], axis=0)
+                    if d_arr.ndim == 2:
+                        d_arr = d_arr.reshape(len(idxs), -1, 2)
+                else:
+                    d_arr = np.stack(
+                        [np.stack([f[col][i] for i in idxs], axis=0) for col in distractor_slot_cols],
+                        axis=1,
+                    )
+                distractor_all_list.append(d_arr)
 
     all_px = np.concatenate(pixels_list, axis=0)
     all_groups = np.concatenate(group_list, axis=0)
     all_targets = {c: np.concatenate(v, axis=0) for c, v in targets.items()}
     goal_px = np.concatenate(goal_pixels, axis=0)
     goal_tgts = {c: np.concatenate(v, axis=0) for c, v in goal_targets.items()}
+    distractor_all_xy = np.concatenate(distractor_all_list, axis=0) if distractor_all_list else None
+
+    all_proprio = None
+    goal_proprio = None
+    if proprio_list:
+        p_mean = np.asarray(proprio_stats["mean"], dtype=np.float32).reshape(1, -1)
+        p_std = np.asarray(proprio_stats["std"], dtype=np.float32).reshape(1, -1)
+        all_proprio = np.nan_to_num((np.concatenate(proprio_list, axis=0) - p_mean) / p_std, nan=0.0, posinf=0.0, neginf=0.0)
+        goal_proprio = np.nan_to_num((np.concatenate(goal_proprio_list, axis=0) - p_mean) / p_std, nan=0.0, posinf=0.0, neginf=0.0)
 
     @torch.no_grad()
-    def _encode_frames(px_np: np.ndarray):
-        h_all, z_all, splits_all = [], [], []
+    def _encode_frames(px_np: np.ndarray, proprio_np: np.ndarray | None = None):
+        h_all, z_all, splits_all, gaze_all = [], [], [], []
         for s in range(0, len(px_np), batch_size):
             batch_px = _normalize_pixels(torch.from_numpy(px_np[s : s + batch_size]).to(device))
-            out = _encode_pixel_batch(l1, batch_px)
+            batch_pr = (
+                torch.from_numpy(proprio_np[s : s + batch_size]).to(device=device, dtype=torch.float32)
+                if proprio_np is not None
+                else None
+            )
+            out = _encode_pixel_batch(l1, batch_px, batch_pr)
             z_all.append(out["embed"].cpu())
             h_all.append(out["pre_proj"].cpu())
             if out["split_indices"] is not None:
                 splits_all.append(out["split_indices"].cpu())
+            if out["gaze_logits"] is not None:
+                gaze_all.append(out["gaze_logits"].cpu())
         h_cat = torch.cat(h_all, dim=0)
         z_cat = torch.cat(z_all, dim=0)
         sp_cat = torch.cat(splits_all, dim=0).numpy() if splits_all else None
-        return h_cat, z_cat, sp_cat
+        gl_cat = torch.cat(gaze_all, dim=0).numpy() if gaze_all else None
+        return h_cat, z_cat, sp_cat, gl_cat
 
-    h_live, z_live, sp_live = _encode_frames(all_px)
-    _, _, sp_goal = _encode_frames(goal_px)
+    h_live, z_live, sp_live, gl_live = _encode_frames(all_px, all_proprio)
+    _, _, sp_goal, gl_goal = _encode_frames(goal_px, goal_proprio)
 
     health = compute_representation_health(h_live, z_live)
     probe_r2 = {}
@@ -275,8 +413,18 @@ def evaluate_checkpoint(
         probe_r2[f"{c}_post"] = round(_ridge_groupkfold_r2(z_live.numpy(), y, all_groups), 4)
         probe_r2[f"{c}_pre"] = round(_ridge_groupkfold_r2(h_live.numpy(), y, all_groups), 4)
 
-    gaze_metrics = {}
-    if sp_live is not None:
+    gaze_metrics: dict[str, float] = {}
+    num_splits = int(sp_live.shape[1]) if sp_live is not None else 8
+    if gl_live is not None:
+        h_live_g, mass_live_g = _compute_gaze_distribution_stats(gl_live, num_splits=num_splits)
+        gaze_metrics["gaze_entropy_live"] = h_live_g
+        gaze_metrics["top8_mass_live"] = mass_live_g
+    if gl_goal is not None:
+        h_goal_g, mass_goal_g = _compute_gaze_distribution_stats(gl_goal, num_splits=num_splits)
+        gaze_metrics["gaze_entropy_goal"] = h_goal_g
+        gaze_metrics["top8_mass_goal"] = mass_goal_g
+
+    if sp_live is not None and env in ("fourroom", "pusht"):
         agent_key = "xy" if "xy" in all_targets else ("agent_xy" if "agent_xy" in all_targets else None)
         if agent_key is not None:
             cells_live = _xy_to_coarse_cell(all_targets[agent_key], env)
@@ -289,10 +437,8 @@ def evaluate_checkpoint(
             b_cells = _xy_to_coarse_cell(all_targets["block_xy"], env)
             gaze_metrics["block_recall_live_exact"] = round(_cell_recall(sp_live, b_cells, radius=0), 4)
             gaze_metrics["block_recall_live_r1"] = round(_cell_recall(sp_live, b_cells, radius=1), 4)
-        if "distractor0_xy" in all_targets:
-            d_cells = _xy_to_coarse_cell(all_targets["distractor0_xy"], env)
-            hits = (sp_live == d_cells[:, None]).sum(axis=1) / float(sp_live.shape[1])
-            gaze_metrics["distractor_split_rate"] = round(float(hits.mean()), 4)
+        if distractor_all_xy is not None:
+            gaze_metrics.update(_compute_distractor_gaze_metrics(sp_live, distractor_all_xy, env=env))
 
     img_size = int(all_px.shape[-1])
     h3_grad = check_h3_ste_grad(wm, img_size, device)

@@ -1,5 +1,6 @@
 import copy
 import logging
+import shutil
 import threading
 import torch
 from pathlib import Path
@@ -173,16 +174,28 @@ def _revert_sync_batchnorm(module: torch.nn.Module) -> torch.nn.Module:
     return cloned
 
 
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Copy ``src`` to ``dst`` atomically via a temporary sibling file."""
+    dst = Path(dst)
+    if src.resolve() == dst.resolve():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    shutil.copy2(src, tmp)
+    tmp.replace(dst)
+
+
 class ModelObjectCallBack(Callback):
     """Save the model object periodically and when training finishes."""
 
-    def __init__(self, dirpath, filename='model_object', epoch_interval=1):
+    def __init__(self, dirpath, filename='model_object', epoch_interval=1, mirror_dirpath=None):
         super().__init__()
         self.dirpath, self.filename, self.epoch_interval = (
             Path(dirpath),
             filename,
             epoch_interval,
         )
+        self.mirror_dirpath = Path(mirror_dirpath) if mirror_dirpath else None
         self._saved_final = False
 
     def _save_final(self, trainer, pl_module):
@@ -190,6 +203,8 @@ class ModelObjectCallBack(Callback):
             return
         path = self.dirpath / f'{self.filename}_object.ckpt'
         torch.save(_revert_sync_batchnorm(pl_module.model), path)
+        if self.mirror_dirpath is not None:
+            _atomic_copy_file(path, self.mirror_dirpath / path.name)
         self._saved_final = True
         logging.info(f'Saved final world model to {path}')
 
@@ -200,6 +215,8 @@ class ModelObjectCallBack(Callback):
         if epoch % self.epoch_interval == 0:
             path = self.dirpath / f'{self.filename}_epoch_{epoch}_object.ckpt'
             torch.save(_revert_sync_batchnorm(pl_module.model), path)
+            if self.mirror_dirpath is not None:
+                _atomic_copy_file(path, self.mirror_dirpath / path.name)
             logging.info(f'Saved world model to {path}')
         if epoch == trainer.max_epochs:
             self._save_final(trainer, pl_module)
@@ -221,9 +238,10 @@ class ResumeCheckpoint(Callback):
     not fast-forwarded: the resumed epoch restarts its sample order.
     """
 
-    def __init__(self, path: Path, every_n: int):
+    def __init__(self, path: Path, every_n: int, mirror_path: Path | str | None = None):
         super().__init__()
         self.path, self.every_n = Path(path), int(every_n)
+        self.mirror_path = Path(mirror_path) if mirror_path else None
 
     def _save(self, trainer) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,6 +249,8 @@ class ResumeCheckpoint(Callback):
         trainer.save_checkpoint(str(tmp))
         if trainer.is_global_zero:
             tmp.replace(self.path)
+            if self.mirror_path is not None:
+                _atomic_copy_file(self.path, self.mirror_path)
             logging.info(f"Resume checkpoint after train batch {_batches_done(trainer)} -> {self.path}")
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):

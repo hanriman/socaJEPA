@@ -642,15 +642,16 @@ def plot_ood_distractor_curve(ood_root: Path, out_path: Path) -> Path | None:
     if not ood_root.is_dir():
         return None
     series_specs = (
-        ("blue", re.compile(r"eval_ood_blue_d(\d+)$"), "Pure Blue (clutter scaling)", "#2563eb", "o"),
-        ("multicolor", re.compile(r"eval_ood_multicolor_d(\d+)$"), "Multi-Color (unseen colors)", "#dc2626", "s"),
-        ("legacy", re.compile(r"eval_ood_d(\d+)$"), "Active Distractors", "#059669", "^"),
+        ("blue", re.compile(r"eval_ood_blue_d(\d+)$"), re.compile(r"xray_ood_blue_d(\d+)\.json$"), "Pure Blue (clutter scaling)", "#2563eb", "o"),
+        ("multicolor", re.compile(r"eval_ood_multicolor_d(\d+)$"), re.compile(r"xray_ood_multicolor_d(\d+)\.json$"), "Multi-Color (unseen colors)", "#dc2626", "s"),
+        ("legacy", re.compile(r"eval_ood_d(\d+)$"), re.compile(r"xray_ood_d(\d+)\.json$"), "Active Distractors", "#059669", "^"),
     )
     collected: list[tuple[str, str, str, str, list[tuple[int, float]]]] = []
-    for tag, pattern, label, color, marker in series_specs:
+    xray_collected: list[tuple[str, str, str, str, list[dict[str, float]]]] = []
+    for tag, sr_pat, xr_pat, label, color, marker in series_specs:
         pts: list[tuple[int, float]] = []
         for sub in sorted(ood_root.glob("eval_ood_*")):
-            m = pattern.match(sub.name)
+            m = sr_pat.match(sub.name)
             if not m:
                 continue
             metrics = _load_yaml_or_json(sub / "metrics.yaml")
@@ -660,30 +661,152 @@ def plot_ood_distractor_curve(ood_root: Path, out_path: Path) -> Path | None:
             pts.sort(key=lambda t: t[0])
             collected.append((tag, label, color, marker, pts))
 
+        xpts: list[dict[str, float]] = []
+        for xf in sorted(ood_root.glob("xray_ood_*.json")):
+            m = xr_pat.match(xf.name)
+            if not m:
+                continue
+            try:
+                xdata = json.loads(xf.read_text())
+            except Exception:
+                continue
+            d_val = int(m.group(1))
+            probe_r2 = xdata.get("probe_r2", {}) or {}
+            gaze = xdata.get("gaze", {}) or {}
+            leak_r2 = _to_float(probe_r2.get("distractor_mean_xy_post"))
+            if leak_r2 is None:
+                leak_r2 = _to_float(probe_r2.get("distractor0_xy_post"))
+            split_rate = _to_float(gaze.get("distractor_split_rate"))
+            split_chance = _to_float(gaze.get("distractor_split_chance"))
+            recall_any = _to_float(gaze.get("distractor_recall_any"))
+            if any(v is not None for v in (leak_r2, split_rate, recall_any)):
+                xpts.append(
+                    {
+                        "d": float(d_val),
+                        "leak_r2": float("nan") if leak_r2 is None else leak_r2,
+                        "split_rate": float("nan") if split_rate is None else split_rate * 100.0,
+                        "split_chance": (
+                            min(d_val, 64) / 64.0 * 100.0 if split_chance is None else split_chance * 100.0
+                        ),
+                        "recall_any": float("nan") if recall_any is None else recall_any * 100.0,
+                    }
+                )
+        if xpts:
+            xpts.sort(key=lambda t: t["d"])
+            xray_collected.append((tag, label, color, marker, xpts))
+
     # Prefer explicit blue/multicolor curves when present; keep legacy only as fallback.
-    has_split_modes = any(tag in ("blue", "multicolor") for tag, *_ in collected)
-    if has_split_modes:
+    if any(tag in ("blue", "multicolor") for tag, *_ in collected):
         collected = [c for c in collected if c[0] != "legacy"]
-    if not collected:
+    if any(tag in ("blue", "multicolor") for tag, *_ in xray_collected):
+        xray_collected = [c for c in xray_collected if c[0] != "legacy"]
+    if not collected and not xray_collected:
         return None
 
     plt = _load_matplotlib()
-    fig, ax = plt.subplots(figsize=(7.2, 4.0), dpi=150)
+    has_xray_panels = bool(xray_collected)
+    if has_xray_panels:
+        fig, axes = plt.subplots(1, 3, figsize=(15.4, 4.2), dpi=150)
+        ax_sr, ax_leak, ax_split = axes[0], axes[1], axes[2]
+    else:
+        fig, ax_sr = plt.subplots(figsize=(7.2, 4.0), dpi=150)
+
     all_ds: set[int] = set()
     for _, label, color, marker, pts in collected:
         ds = [p[0] for p in pts]
         srs = [p[1] for p in pts]
         all_ds.update(ds)
-        ax.plot(ds, srs, marker=marker, linewidth=2.0, markersize=7, color=color, label=label)
+        ax_sr.plot(ds, srs, marker=marker, linewidth=2.0, markersize=7, color=color, label=label)
         for d, sr in zip(ds, srs):
-            ax.annotate(f"{sr:.1f}%", (d, sr), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8.5, color=color)
-    ax.set_xticks(sorted(all_ds))
-    ax.set_ylim(0, 108)
-    ax.set_xlabel("Active Distractors (d)")
-    ax.set_ylabel("Planning Success Rate (%)")
-    ax.set_title(f"Zero-Shot OOD Distractor Robustness — {ood_root.name}")
-    if len(collected) > 1:
-        ax.legend(frameon=False, fontsize=8.5, loc="best")
+            ax_sr.annotate(f"{sr:.1f}%", (d, sr), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8.5, color=color)
+    if all_ds:
+        ax_sr.set_xticks(sorted(all_ds))
+    ax_sr.set_ylim(0, 108)
+    ax_sr.set_xlabel("Active Distractors (d)")
+    ax_sr.set_ylabel("Planning Success Rate (%)")
+    ax_sr.set_title(
+        "Planning Success Rate (%)" if has_xray_panels else f"Zero-Shot OOD Distractor Robustness — {ood_root.name}"
+    )
+    if len(collected) > 1 or (has_xray_panels and collected):
+        ax_sr.legend(frameon=False, fontsize=8.0, loc="best")
+
+    if has_xray_panels:
+        leak_ds: set[int] = set()
+        split_ds: set[int] = set()
+        chance_map: dict[int, float] = {}
+        leak_vals_all: list[float] = []
+
+        for _, label, color, marker, xpts in xray_collected:
+            l_pts = [(int(p["d"]), p["leak_r2"]) for p in xpts if math.isfinite(p["leak_r2"])]
+            if l_pts:
+                ds_l = [p[0] for p in l_pts]
+                vs_l = [p[1] for p in l_pts]
+                leak_ds.update(ds_l)
+                leak_vals_all.extend(vs_l)
+                ax_leak.plot(ds_l, vs_l, marker=marker, linewidth=2.0, markersize=6.5, color=color, label=label)
+                for d_v, r2_v in l_pts:
+                    ax_leak.annotate(f"{r2_v:.2f}", (d_v, r2_v), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8.0, color=color)
+
+            s_pts = [(int(p["d"]), p["split_rate"]) for p in xpts if math.isfinite(p["split_rate"])]
+            r_pts = [(int(p["d"]), p["recall_any"]) for p in xpts if math.isfinite(p["recall_any"])]
+            for p in xpts:
+                d_i = int(p["d"])
+                split_ds.add(d_i)
+                chance_map[d_i] = p["split_chance"]
+            if s_pts:
+                ax_split.plot(
+                    [p[0] for p in s_pts],
+                    [p[1] for p in s_pts],
+                    marker=marker,
+                    linewidth=2.0,
+                    markersize=6.5,
+                    color=color,
+                    label=f"{label} split%",
+                )
+            if r_pts:
+                ax_split.plot(
+                    [p[0] for p in r_pts],
+                    [p[1] for p in r_pts],
+                    marker=marker,
+                    linestyle=":",
+                    linewidth=1.6,
+                    markersize=5.5,
+                    color=color,
+                    alpha=0.85,
+                    label=f"{label} any-recall%",
+                )
+
+        if leak_ds:
+            ax_leak.set_xticks(sorted(leak_ds))
+        y_lo = min(0.0, min(leak_vals_all) - 0.05) if leak_vals_all else 0.0
+        ax_leak.set_ylim(y_lo, 1.08)
+        ax_leak.set_xlabel("Active Distractors (d)")
+        ax_leak.set_ylabel("Ridge R² on Z1")
+        ax_leak.set_title("Distractor Position Leakage (R²)")
+        if not leak_vals_all:
+            ax_leak.text(0.5, 0.5, "No distractor_mean_xy R² (d=0 only)", ha="center", va="center", transform=ax_leak.transAxes, fontsize=8.5)
+        elif len(xray_collected) > 1:
+            ax_leak.legend(frameon=False, fontsize=8.0, loc="best")
+
+        if split_ds:
+            sorted_sds = sorted(split_ds)
+            ax_split.set_xticks(sorted_sds)
+            ax_split.plot(
+                sorted_sds,
+                [chance_map[d_i] for d_i in sorted_sds],
+                color="#111827",
+                linestyle="--",
+                linewidth=1.5,
+                label="d/64 uniform chance",
+            )
+        ax_split.set_ylim(0, 108)
+        ax_split.set_xlabel("Active Distractors (d)")
+        ax_split.set_ylabel("Percentage (%)")
+        ax_split.set_title("Gaze Distractor Split Rate vs d/64")
+        ax_split.legend(frameon=False, fontsize=7.5, loc="best")
+
+        fig.suptitle(f"Zero-Shot OOD Distractor Robustness & Gaze Leakage — {ood_root.name}", fontsize=10.5, fontweight="bold")
+
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, bbox_inches="tight")

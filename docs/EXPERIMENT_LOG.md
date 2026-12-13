@@ -4,6 +4,26 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-13 — Second Full-Repo Audit: `GradScaler` Double-Unscale Fix, `Uniform-256` Gate #3 Calibration & H2 Confidence Gating
+
+### Critical Training / Validity Bugs Found & Fixed
+1. **`GradScaler` Double-Unscaling Bug Under `LightningOptimizer` (`16-mixed` on Kaggle `T4 x2`) ([hjepa_utils.py](../h_jepa/hjepa_utils.py), [main_hjepa.py](../h_jepa/main_hjepa.py)):**
+   - **Root cause:** `GradClipModule.clip_gradients(optimizer, ...)` received Lightning's `LightningOptimizer` wrapper and called `scaler.unscale_(optimizer)`, while Lightning's `MixedPrecision.optimizer_step` later called `scaler.unscale_(optimizer._optimizer)`. Because `GradScaler` keys `_per_optimizer_states` by `id(opt)` (`id(lo) != id(raw_opt)`), both calls succeeded silently and divided gradients by the loss scale (`65536`) **twice**!
+   - **Fix:** Extracted `clip_and_unscale_optimizer_gradients` in `hjepa_utils.py` to unwrap `getattr(optimizer, "optimizer", getattr(optimizer, "_optimizer", optimizer))` before calling `scaler.unscale_(raw_optimizer)`, and updated `GradClipModule.clip_gradients` to check `trainer.scaler`, `trainer.precision_plugin.scaler`, and `trainer.strategy.precision_plugin.scaler`.
+2. **Official `Uniform-256` Baseline Calibration (`fourroom_hjepa_l2/seed42`) & Gate #3 Recalibration ([hf_vit.py](../h_jepa/models/encoders/hf_vit.py), [spec.md](spec.md)):**
+   - **Empirical baseline:** Saved Kaggle output `stage0_uniform256_s42_xray.json` measured `erank_h=42.67`, `erank_z=83.63`, `f_h=0.1538`, `cos_h=0.8460`, `cos_z=0.0058`, `status="O"` alongside `100%` (`5/5`) planning SR. Because official `Uniform-256` itself yields `status="O"` (`f_H=0.154`) under upstream `BatchNorm1d(2048)` heads, Stage-0 Gate #3 now requires zero dimensional/complete collapse (`status not in {"D", "C"}`, `cos_z < 0.05`, tracking `Uniform-256` `erank(H)`/`erank(Z)`).
+   - **DDP safety (`hf_vit.py`):** Verified official `Uniform-256` checkpoints retain `embeddings.mask_token` (`requires_grad=True`); froze `mask_token.requires_grad_(False)` after `ViTModel(..., use_mask_token=use_mask_token)` so checkpoints stay bit-compatible without leaving unused trainable parameters in DDP.
+3. **H2 Boltzmann IDM-Confidence Weighting ([coarse_idm.py](../h_jepa/models/socajepa/coarse_idm.py), [hjepa_utils.py](../h_jepa/hjepa_utils.py)):**
+   - Weighted per-transition H2 KL loss by detached, mean-1-normalized Boltzmann confidence $c_{b,t} = \text{sg}(B(T-1)\,\text{softmax}(-\beta\,e_{b,t}/\max(\bar{e}, 10^{-3})))$ (`confidence_beta = 1.0`) so wall-bump and distractor-hijacked transitions are suppressed without changing `lambda_gaze = 0.02` scale; added logging for `idm_motion_scale_level1` and `gaze_conf_eff_frac_level1`, fixed `"validate"` stage health logging, and logged isolated `pixel_embed_1` health + `erank_z_fused`.
+4. **Kaggle Multi-Session Resume Mirroring, Colab Local SSD Storage & Scoped SHA256 Verification ([utils.py](../h_jepa/utils.py), [download_datasets.sh](../scripts/download_datasets.sh), 6 notebooks):**
+   - Added atomic checkpoint mirroring (`resume_mirror_dir` in base YAMLs, `ModelObjectCallBack`, `ResumeCheckpoint`, and `RESUME_FROM_DIR`/`RESUME_MIRROR_DIR` in [fourroom_stage0_gate.ipynb](../notebooks/kaggle/fourroom_stage0_gate.ipynb) & [fourroom_soca_train.ipynb](../notebooks/kaggle/fourroom_soca_train.ipynb)).
+   - Updated Colab notebooks ([pusht_soca_l2.ipynb](../notebooks/colab/pusht_soca_l2.ipynb), [cube_soca_l2.ipynb](../notebooks/colab/cube_soca_l2.ipynb), [antmaze_soca_l2.ipynb](../notebooks/colab/antmaze_soca_l2.ipynb)) to stage HDF5 datasets on local SSD (`DATA_DIR = /content/hjepa_data`, `ckpts` symlinked to Drive) and added `Uniform-256` Baseline Calibration cells.
+   - Scoped `sha256sum` checks in `download_datasets.sh` per `$env`, added `.pt` trajectory support + `distractor_mean_xy` + `health_pixel` + Push-T `block_recall_goal_{exact,r1}` to [probe_latents.py](../h_jepa/scripts/probe_latents.py), upgraded `plot_ood_distractor_curve` in [plot_notebook_summary.py](../h_jepa/scripts/plot_notebook_summary.py) to a 3-panel RQ4 figure, and skipped redundant `multicolor` `d <= 1` in [fourroom_soca_ood_eval.ipynb](../notebooks/kaggle/fourroom_soca_ood_eval.ipynb).
+5. **Regression Tests & Verification ([test_socajepa.py](../h_jepa/tests/test_socajepa.py)):**
+   - Added 6 targeted regression tests covering single-pass `GradScaler` unscaling, Boltzmann H2 weighting, `HF ViT` `mask_token` freeze, atomic checkpoint mirroring, `.pt` OOD probing, and the 3-panel RQ4 plot.
+
+---
+
 ## 2026-12-13 — Full Repository Audit & Validity Remediation (Pre-Stage-0 Hardening)
 
 ### Audit Findings & Fixes Implemented

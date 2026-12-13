@@ -36,11 +36,13 @@ class CoarseAttentionIDM(nn.Module):
         score_hidden_dim: int = 128,
         act_hidden_dim: int = 192,
         init_motion_scale: float = 1.0,
+        confidence_beta: float = 1.0,
     ):
         super().__init__()
         pair_dim = int(scout_dim) * 2
         self.scout_dim = int(scout_dim)
         self.action_dim = int(action_dim)
+        self.confidence_beta = float(confidence_beta)
 
         # No leading LayerNorm: preserve static (delta ≈ 0) vs. moving (delta != 0) scale.
         self.score_mlp = nn.Sequential(
@@ -112,16 +114,32 @@ class CoarseAttentionIDM(nn.Module):
                     f"Action target shape {tuple(target_act.shape)} does not match "
                     f"predicted action shape {tuple(pred_act.shape)}"
                 )
-            idm_loss = F.mse_loss(pred_act, target_act)
+            per_step_err = (pred_act - target_act).pow(2).mean(dim=-1)  # (B, T-1)
+            idm_loss = per_step_err.mean()
 
-            # H2: D_KL(sg(w_t^IDM) || softmax(l_t))
+            # H2: confidence-weighted D_KL(sg(w_t^IDM) || softmax(l_t))
             log_w_hat = F.log_softmax(gaze_logits[:, :-1].float(), dim=-1)  # (B, T-1, C)
             w_idm_sg = w_idm.detach()
-            gaze_kl_loss = F.kl_div(
-                log_w_hat.reshape(-1, C),
-                w_idm_sg.reshape(-1, C),
-                reduction="batchmean",
+            per_step_kl = (
+                F.kl_div(
+                    log_w_hat.reshape(-1, C),
+                    w_idm_sg.reshape(-1, C),
+                    reduction="none",
+                )
+                .sum(dim=-1)
+                .reshape(B, T - 1)
             )
+            if self.confidence_beta > 0:
+                err_sg = per_step_err.detach()
+                norm_err = (err_sg / err_sg.mean().clamp_min(1e-3)).reshape(-1)
+                conf = (
+                    (B * (T - 1))
+                    * torch.softmax(-self.confidence_beta * norm_err, dim=0)
+                ).reshape(B, T - 1).detach()
+                gaze_kl_loss = (conf * per_step_kl).mean()
+            else:
+                conf = torch.ones_like(per_step_kl)
+                gaze_kl_loss = per_step_kl.mean()
 
             with torch.no_grad():
                 eps = 1e-8
@@ -129,6 +147,8 @@ class CoarseAttentionIDM(nn.Module):
                 w_hat = log_w_hat.exp()
                 gaze_entropy = -(w_hat * log_w_hat).sum(dim=-1).mean()
                 idm_max_weight = w_idm_sg.max(dim=-1).values.mean()
+                gaze_conf_eff_frac = 1.0 / conf.pow(2).mean().clamp_min(eps)
+                motion_scale = self.motion_scale.detach().float()
 
         return {
             "idm_loss": idm_loss,
@@ -137,4 +157,6 @@ class CoarseAttentionIDM(nn.Module):
             "idm_entropy": idm_entropy,
             "gaze_entropy": gaze_entropy,
             "idm_max_weight": idm_max_weight,
+            "gaze_conf_eff_frac": gaze_conf_eff_frac,
+            "motion_scale": motion_scale,
         }

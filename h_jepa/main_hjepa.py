@@ -14,7 +14,12 @@ from loguru import logger as logging
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
-from hjepa_utils import create_world_model, hjepa_forward, split_level1_soca_gaze_params
+from hjepa_utils import (
+    clip_and_unscale_optimizer_gradients,
+    create_world_model,
+    hjepa_forward,
+    split_level1_soca_gaze_params,
+)
 from models.socajepa.callbacks import GpuVramAndThroughputCallback, SocaGazeGradNormCallback
 from utils import (
     ModelObjectCallBack,
@@ -57,40 +62,18 @@ class GradClipModule(spt.Module):
         scaler = getattr(trainer, "scaler", None)
         if scaler is None:
             scaler = getattr(getattr(trainer, "precision_plugin", None), "scaler", None)
-        if scaler is not None:
-            try:
-                scaler.unscale_(optimizer)
-            except RuntimeError as exc:
-                if "already been called" not in str(exc):
-                    raise
-        clip_val = float(gradient_clip_val)
-        if per_level:
-            # grad_clip_per_level: each param group gets its own norm budget.
-            for group in optimizer.param_groups:
-                params = [p for p in group["params"] if p.grad is not None]
-                if params:
-                    torch.nn.utils.clip_grad_norm_(params, clip_val)
-        else:
-            # Keep world-model clipping identical to upstream H-JEPA while isolating
-            # soca_gaze (scout/gaze_head/coarse_idm) from SIGReg/L2 global clip scaling.
-            wm_params = [
-                p
-                for g in optimizer.param_groups
-                if g.get("name") != "level1_soca_gaze"
-                for p in g["params"]
-                if p.grad is not None
-            ]
-            if wm_params:
-                torch.nn.utils.clip_grad_norm_(wm_params, clip_val)
-            gaze_params = [
-                p
-                for g in optimizer.param_groups
-                if g.get("name") == "level1_soca_gaze"
-                for p in g["params"]
-                if p.grad is not None
-            ]
-            if gaze_params:
-                torch.nn.utils.clip_grad_norm_(gaze_params, clip_val)
+        if scaler is None:
+            scaler = getattr(
+                getattr(getattr(trainer, "strategy", None), "precision_plugin", None),
+                "scaler",
+                None,
+            )
+        clip_and_unscale_optimizer_gradients(
+            optimizer,
+            clip_val=gradient_clip_val,
+            scaler=scaler,
+            per_level=per_level,
+        )
 
 
 class ResumableManager(spt.Manager):
@@ -357,10 +340,13 @@ def run(cfg):
     logging.info(f"Saved training normalizer artifact to {normalizer_path}")
 
     lr_callback = pl.pytorch.callbacks.LearningRateMonitor(logging_interval="step")
+    raw_mirror_dir = cfg.get("resume_mirror_dir", None)
+    mirror_dir = Path(str(raw_mirror_dir)).expanduser() if raw_mirror_dir else None
     object_dump_callback = ModelObjectCallBack(
         dirpath=run_dir,
         filename=cfg.output_model_name,
         epoch_interval=int(cfg.save_every_n_epochs),
+        mirror_dirpath=mirror_dir,
     )
     debug_cleanup_callback = DebugArtifactCleanupCallback(
         enabled=bool(cfg.get("quick_debug", False)),
@@ -387,8 +373,13 @@ def run(cfg):
     )
 
     resume_file = run_dir / "lightning_resume" / "last.ckpt"
+    resume_mirror_file = mirror_dir / "lightning_resume" / "last.ckpt" if mirror_dir else None
     resume_every = cfg.get("resume_every_n_steps", 2000)
-    resume_callbacks = [ResumeCheckpoint(resume_file, resume_every)] if resume_every else []
+    resume_callbacks = (
+        [ResumeCheckpoint(resume_file, resume_every, mirror_path=resume_mirror_file)]
+        if resume_every
+        else []
+    )
     spt.set(requeue_checkpoint=not resume_every)  # lightning_resume/ already holds the full state
 
     trainer_kwargs = OmegaConf.to_container(cfg.trainer, resolve=True)

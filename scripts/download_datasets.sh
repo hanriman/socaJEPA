@@ -16,13 +16,13 @@ for env in $ENVS; do
       echo "[fourroom] Downloading fourroom_tp35_d1* from jepa-world-models/h-jepa..."
       hf download jepa-world-models/h-jepa --repo-type dataset --local-dir "$HJEPA_HOME" \
         --include "fourroom_tp35_d1*" --include "SHA256SUMS"
-      (cd "$HJEPA_HOME" && sha256sum -c --ignore-missing SHA256SUMS)
+      (cd "$HJEPA_HOME" && grep -E 'fourroom_tp35_d1' SHA256SUMS | sha256sum -c --ignore-missing -)
       ;;
     ant)
       echo "[ant] Downloading visual_antmaze_medium_* from jepa-world-models/h-jepa..."
       hf download jepa-world-models/h-jepa --repo-type dataset --local-dir "$HJEPA_HOME" \
         --include "visual_antmaze_medium_*" --include "SHA256SUMS"
-      (cd "$HJEPA_HOME" && sha256sum -c --ignore-missing SHA256SUMS)
+      (cd "$HJEPA_HOME" && grep -E 'visual_antmaze_medium_' SHA256SUMS | sha256sum -c --ignore-missing -)
       ;;
     pusht)
       echo "[pusht] Downloading pusht_expert_train.h5.zst and pusht_expert_val.h5..."

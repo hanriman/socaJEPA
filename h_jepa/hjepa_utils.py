@@ -188,6 +188,10 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                 output["idm_entropy_level1"] = cidm_out["idm_entropy"]
                 output["gaze_entropy_level1"] = cidm_out["gaze_entropy"]
                 output["idm_max_weight_level1"] = cidm_out["idm_max_weight"]
+                if "motion_scale" in cidm_out:
+                    output["idm_motion_scale_level1"] = cidm_out["motion_scale"]
+                if "gaze_conf_eff_frac" in cidm_out:
+                    output["gaze_conf_eff_frac_level1"] = cidm_out["gaze_conf_eff_frac"]
                 if lambda_idm > 0:
                     level_loss = level_loss + lambda_idm * cidm_out["idm_loss"]
                 if lambda_gaze > 0:
@@ -210,7 +214,11 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     losses_dict = {
         f"{stage}/{k}": v.detach()
         for k, v in output.items()
-        if "loss" in k or "entropy" in k or "idm_max_weight" in k
+        if "loss" in k
+        or "entropy" in k
+        or "idm_max_weight" in k
+        or "idm_motion_scale" in k
+        or "gaze_conf_eff_frac" in k
     }
     # Periodic read-only SADL representation health diagnostics (zero training cost).
     health_every = int(cfg.get("health_log_every", 200))
@@ -218,14 +226,24 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     if (
         "pre_proj_1" in output
         and "embed_1" in output
-        and (stage == "val" or (health_every > 0 and step_idx % health_every == 0))
+        and (stage in ("val", "validate") or (health_every > 0 and step_idx % health_every == 0))
     ):
-        from models.socajepa.diagnostics import compute_representation_health
+        from models.socajepa.diagnostics import (
+            compute_effective_rank,
+            compute_representation_health,
+        )
 
-        health = compute_representation_health(output["pre_proj_1"], output["embed_1"])
+        z_pixel = output.get("pixel_embed_1", output["embed_1"])
+        health = compute_representation_health(output["pre_proj_1"], z_pixel)
         for hk in ("erank_h", "erank_z", "f_h", "cos_h", "cos_z"):
             losses_dict[f"{stage}/health/{hk}"] = torch.tensor(
-                health[hk], device=output["embed_1"].device, dtype=torch.float32
+                health[hk], device=z_pixel.device, dtype=torch.float32
+            )
+        if "pixel_embed_1" in output:
+            losses_dict[f"{stage}/health/erank_z_fused"] = torch.tensor(
+                compute_effective_rank(output["embed_1"]),
+                device=output["embed_1"].device,
+                dtype=torch.float32,
             )
 
     self.log_dict(losses_dict, on_step=True, sync_dist=True)
@@ -413,6 +431,7 @@ def create_world_model(cfg):
                         score_hidden_dim=int(cidm_cfg.get("score_hidden_dim", 128)),
                         act_hidden_dim=int(cidm_cfg.get("act_hidden_dim", 192)),
                         init_motion_scale=float(cidm_cfg.get("init_motion_scale", 1.0)),
+                        confidence_beta=float(cidm_cfg.get("confidence_beta", 1.0)),
                     )
 
         jepas.append(jepa)
@@ -474,3 +493,49 @@ def split_level1_soca_gaze_params(level1_module):
         else:
             wm_params.append(p)
     return wm_params, soca_gaze_params
+
+
+def clip_and_unscale_optimizer_gradients(
+    optimizer,
+    *,
+    clip_val: float | None,
+    scaler=None,
+    per_level: bool = False,
+) -> None:
+    """Unscale raw optimizer grads at most once, then clip named param groups cleanly."""
+    if clip_val is None or float(clip_val) <= 0:
+        return
+    if scaler is not None:
+        raw_optimizer = getattr(
+            optimizer, "optimizer", getattr(optimizer, "_optimizer", optimizer)
+        )
+        try:
+            scaler.unscale_(raw_optimizer)
+        except RuntimeError as exc:
+            if "already been called" not in str(exc):
+                raise
+    max_norm = float(clip_val)
+    if per_level:
+        for group in optimizer.param_groups:
+            params = [p for p in group["params"] if p.grad is not None]
+            if params:
+                torch.nn.utils.clip_grad_norm_(params, max_norm)
+    else:
+        wm_params = [
+            p
+            for g in optimizer.param_groups
+            if g.get("name") != "level1_soca_gaze"
+            for p in g["params"]
+            if p.grad is not None
+        ]
+        if wm_params:
+            torch.nn.utils.clip_grad_norm_(wm_params, max_norm)
+        gaze_params = [
+            p
+            for g in optimizer.param_groups
+            if g.get("name") == "level1_soca_gaze"
+            for p in g["params"]
+            if p.grad is not None
+        ]
+        if gaze_params:
+            torch.nn.utils.clip_grad_norm_(gaze_params, max_norm)

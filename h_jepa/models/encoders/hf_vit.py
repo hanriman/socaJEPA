@@ -36,6 +36,9 @@ def create_hf_vit(
         add_pooling_layer=False,
         use_mask_token=use_mask_token,
     )
+    mask_token = getattr(getattr(model, "embeddings", None), "mask_token", None)
+    if mask_token is not None:
+        mask_token.requires_grad_(False)
 
     if gradient_checkpointing:
         ckpt_kwargs = {"use_reentrant": False}

@@ -837,6 +837,204 @@ def test_fourroom_ood_config_and_dual_curve_plot(tmp_path):
     assert out_xray is not None and out_xray.stat().st_size > 1000
 
 
+def test_clip_and_unscale_optimizer_gradients_no_double_unscale_with_lightning_wrapper():
+    """Unscaling a LightningOptimizer wrapper must unscale the underlying raw optimizer once."""
+    from lightning.pytorch.core.optimizer import LightningOptimizer
+    from hjepa_utils import clip_and_unscale_optimizer_gradients
+
+    p_wm = torch.nn.Parameter(torch.tensor([1.0]))
+    p_gaze = torch.nn.Parameter(torch.tensor([1.0]))
+    raw_opt = torch.optim.SGD(
+        [
+            {"params": [p_wm], "name": "level1"},
+            {"params": [p_gaze], "name": "level1_soca_gaze"},
+        ],
+        lr=1e-3,
+    )
+    lo = LightningOptimizer.__new__(LightningOptimizer)
+    lo._optimizer = raw_opt
+    lo._strategy = None
+    lo._on_after_step = lambda: None
+    lo._on_before_step = lambda: None
+
+    scaler = torch.amp.GradScaler("cpu", init_scale=65536.0, enabled=True)
+    scaler.scale((p_wm + p_gaze).sum()).backward()
+
+    clip_and_unscale_optimizer_gradients(lo, clip_val=10.0, scaler=scaler, per_level=False)
+    assert abs(float(p_wm.grad.item()) - 1.0) < 1e-5
+    assert abs(float(p_gaze.grad.item()) - 1.0) < 1e-5
+
+    # Simulates Lightning MixedPrecision.optimizer_step calling scaler.unscale_(lo._optimizer).
+    with pytest.raises(RuntimeError, match="already been called"):
+        scaler.unscale_(lo._optimizer)
+    assert abs(float(p_wm.grad.item()) - 1.0) < 1e-5
+
+
+def test_coarse_idm_confidence_weighting_downweights_high_error_steps():
+    """Boltzmann IDM confidence must downweight high-MSE transitions in H2 gaze_kl_loss."""
+    torch.manual_seed(7)
+    cidm = CoarseAttentionIDM(scout_dim=16, action_dim=4, score_hidden_dim=16, act_hidden_dim=16, confidence_beta=1.0)
+    cidm_unweighted = CoarseAttentionIDM(scout_dim=16, action_dim=4, score_hidden_dim=16, act_hidden_dim=16, confidence_beta=0.0)
+    cidm_unweighted.load_state_dict(cidm.state_dict())
+
+    B, T, C, D, A = 2, 2, 64, 16, 4
+    scout = torch.randn(B, T, C, D)
+    gaze_logits = torch.zeros(B, T, C)
+    gaze_logits[0, 0, 5] = 4.0  # low KL when matching sample 0; high KL on sample 1 if peaked differently
+    # Make sample 0 have near-zero IDM error and sample 1 have large IDM error.
+    with torch.no_grad():
+        base_out = cidm(scout, gaze_logits, torch.zeros(B, T, A))
+        # Use target matching sample 0 accurately, wrong for sample 1:
+        f_t = scout[:, :-1].float()
+        delta = scout[:, 1:].float() - f_t
+        pooled = (base_out["w_idm"].unsqueeze(-1) * torch.cat([f_t, delta], dim=-1)).sum(dim=-2)
+        pred_act = cidm.act_mlp(pooled)
+    target_act = pred_act.clone().detach()
+    target_act[1] = target_act[1] + 20.0  # large MSE on transition b=1 -> low confidence
+    # Make sample 0 and sample 1 have asymmetric KL values so weighting changes gaze_kl_loss.
+    gaze_logits[1, 0, 0] = -4.0
+
+    out_w = cidm(scout, gaze_logits, target_act)
+    out_u = cidm_unweighted(scout, gaze_logits, target_act)
+    assert torch.allclose(out_w["idm_loss"], out_u["idm_loss"], atol=1e-6)
+    assert 0.0 < float(out_w["gaze_conf_eff_frac"].item()) < 0.99
+    assert float(out_u["gaze_conf_eff_frac"].item()) == pytest.approx(1.0, abs=1e-5)
+    assert not torch.allclose(out_w["gaze_kl_loss"], out_u["gaze_kl_loss"], atol=1e-4)
+
+
+def test_hf_vit_freezes_mask_token_when_enabled():
+    """HF ViTModel keeps mask_token for Uniform-256 checkpoint compatibility with requires_grad=False."""
+    from models.encoders.hf_vit import create_hf_vit
+
+    model = create_hf_vit(
+        size="tiny",
+        image_size=64,
+        patch_size=8,
+        use_mask_token=True,
+    )
+    assert model.embeddings.mask_token is not None
+    assert model.embeddings.mask_token.requires_grad is False
+
+
+def test_resume_checkpoint_and_model_object_callback_mirroring(tmp_path):
+    """ModelObjectCallBack and ResumeCheckpoint must mirror saved artifacts atomically."""
+    from utils import ModelObjectCallBack, ResumeCheckpoint
+
+    primary_dir = tmp_path / "primary"
+    mirror_dir = tmp_path / "mirror"
+    primary_dir.mkdir()
+
+    dummy_model = torch.nn.Linear(4, 2)
+    pl_mod = SimpleNamespace(model=dummy_model)
+
+    def _save_ckpt(path_str: str) -> None:
+        torch.save({"step": 100}, path_str)
+
+    trainer = SimpleNamespace(
+        is_global_zero=True,
+        current_epoch=0,
+        max_epochs=1,
+        save_checkpoint=_save_ckpt,
+        fit_loop=SimpleNamespace(epoch_loop=SimpleNamespace(batch_progress=SimpleNamespace(total=SimpleNamespace(processed=20)))),
+    )
+
+    obj_cb = ModelObjectCallBack(
+        dirpath=primary_dir,
+        filename="test_model",
+        epoch_interval=1,
+        mirror_dirpath=mirror_dir,
+    )
+    obj_cb.on_train_epoch_end(trainer, pl_mod)
+
+    ep_primary = primary_dir / "test_model_epoch_1_object.ckpt"
+    ep_mirror = mirror_dir / "test_model_epoch_1_object.ckpt"
+    final_primary = primary_dir / "test_model_object.ckpt"
+    final_mirror = mirror_dir / "test_model_object.ckpt"
+    assert ep_primary.is_file() and ep_mirror.is_file()
+    assert final_primary.is_file() and final_mirror.is_file()
+    assert ep_primary.read_bytes() == ep_mirror.read_bytes()
+    assert final_primary.read_bytes() == final_mirror.read_bytes()
+
+    resume_primary = primary_dir / "lightning_resume" / "last.ckpt"
+    resume_mirror = mirror_dir / "lightning_resume" / "last.ckpt"
+    res_cb = ResumeCheckpoint(resume_primary, every_n=20, mirror_path=resume_mirror)
+    res_cb.on_train_batch_end(trainer, pl_mod, None, None, 0)
+    assert resume_primary.is_file() and resume_mirror.is_file()
+    assert resume_primary.read_bytes() == resume_mirror.read_bytes()
+
+
+def test_probe_latents_loads_pt_trajectories_and_distractor_mean_xy(tmp_path):
+    """evaluate_checkpoint must read OOD .pt trajectories and compute distractor_mean_xy leakage."""
+    import numpy as np
+    from scripts.probe_latents import evaluate_checkpoint
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(config_name="fourroom_hjepa_l2_soca96")
+    wm, _ = create_world_model(cfg)
+    ckpt_path = tmp_path / "dummy_object.ckpt"
+    torch.save(wm, ckpt_path)
+
+    rng = np.random.default_rng(123)
+    episodes = []
+    for _ in range(6):
+        T = 10
+        xy = rng.uniform(10.0, 210.0, size=(T, 2)).astype(np.float32)
+        d_xy = np.full((T, 5, 2), np.nan, dtype=np.float32)
+        d_xy[:, 0] = rng.uniform(10.0, 210.0, size=(T, 2)).astype(np.float32)
+        d_xy[:, 1] = rng.uniform(10.0, 210.0, size=(T, 2)).astype(np.float32)
+        episodes.append({
+            "pixels": torch.randint(0, 255, (T, 3, 224, 224), dtype=torch.uint8),
+            "xy": torch.from_numpy(xy),
+            "distractor_xy": torch.from_numpy(d_xy),
+            "distractor0_xy": torch.from_numpy(d_xy[:, 0]),
+            "distractor1_xy": torch.from_numpy(d_xy[:, 1]),
+        })
+    pt_path = tmp_path / "ood_d2.pt"
+    torch.save({"format": "fourroom_expert_eval_trajs_v1", "data": episodes}, pt_path)
+
+    res = evaluate_checkpoint(
+        ckpt_path,
+        pt_path,
+        env="fourroom",
+        max_episodes=6,
+        batch_size=4,
+        frameskip=2,
+        device=torch.device("cpu"),
+    )
+    assert res["num_frames"] == 30
+    assert "distractor_mean_xy_post" in res["probe_r2"]
+    assert "distractor_split_rate" in res["gaze"]
+    assert "distractor_recall_any" in res["gaze"]
+
+
+def test_plot_ood_distractor_curve_renders_3panel_with_xray_json(tmp_path):
+    """plot_ood_distractor_curve upgrades cleanly to a 3-panel RQ4 figure when xray_ood_* JSONs exist."""
+    import json
+    pytest.importorskip("matplotlib")
+    from scripts.plot_notebook_summary import plot_ood_distractor_curve
+
+    for mode, ds in (("blue", (0, 1, 3)), ("multicolor", (3,))):
+        for d in ds:
+            d_dir = tmp_path / f"eval_ood_{mode}_d{d}"
+            d_dir.mkdir(parents=True)
+            (d_dir / "metrics.yaml").write_text(f"success_rate: {90.0 - d * 5.0}\n")
+            xjson = {
+                "probe_r2": {"xy_post": 0.9, **({"distractor_mean_xy_post": 0.05 * d} if d > 0 else {})},
+                "gaze": {
+                    "distractor_split_rate": 0.01 * d,
+                    "distractor_split_chance": min(d, 64) / 64.0,
+                    "distractor_recall_any": min(1.0, 0.08 * d),
+                },
+            }
+            (tmp_path / f"xray_ood_{mode}_d{d}.json").write_text(json.dumps(xjson))
+
+    out_png = plot_ood_distractor_curve(tmp_path, tmp_path / "ood_3panel.png")
+    assert out_png is not None and out_png.stat().st_size > 1000
+
+
+
 
 
 

@@ -1104,6 +1104,36 @@ def test_resume_guardrail_strict_fresh_and_resume_validation(tmp_path):
         validate_run_resume_state(run_dir, cfg, resume_mode="resume")
 
 
+def test_resume_guardrail_ddp_worker_rank_does_not_trip_fresh(tmp_path, monkeypatch):
+    """Spawned DDP worker ranks (> 0) must not fail fresh check on rank 0's metadata."""
+    from utils import is_global_zero_process, validate_run_resume_state, write_resume_metadata
+
+    for k in ("GLOBAL_RANK", "RANK", "LOCAL_RANK"):
+        monkeypatch.delenv(k, raising=False)
+    assert is_global_zero_process() is True
+
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    assert is_global_zero_process() is True
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    assert is_global_zero_process() is False
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("RANK", "1")
+    assert is_global_zero_process() is False
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(config_name="fourroom_hjepa_l2_soca96", overrides=["seed=42", "loader.batch_size=64", "trainer.devices=2", "trainer.precision=16-mixed"])
+
+    run_dir = tmp_path / "ckpts" / "fourroom" / "fourroom_hjepa_l2_soca96_mini_test" / "seed42"
+    write_resume_metadata(run_dir, cfg)
+    # Rank 0 must fail loud, while DDP worker rank (> 0) proceeds cleanly.
+    with pytest.raises(FileExistsError, match="refused to overwrite"):
+        validate_run_resume_state(run_dir, cfg, resume_mode="fresh", is_global_zero=True)
+    res_worker = validate_run_resume_state(run_dir, cfg, resume_mode="fresh", is_global_zero=False)
+    assert res_worker["mode"] == "fresh"
+
+
 
 
 

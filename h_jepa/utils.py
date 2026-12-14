@@ -1,6 +1,7 @@
 import copy
 import json
 import logging
+import os
 import shutil
 import threading
 import torch
@@ -366,6 +367,15 @@ RESUME_META_FILENAME = "resume_meta.json"
 VALID_RESUME_MODES = ("fresh", "resume")
 
 
+def is_global_zero_process() -> bool:
+    """Return True iff the current process is rank 0 (single-GPU, Lightning DDP, or torchrun)."""
+    for env_key in ("GLOBAL_RANK", "RANK", "LOCAL_RANK"):
+        val = os.environ.get(env_key)
+        if val is not None:
+            return int(val) == 0
+    return True
+
+
 def build_run_fingerprint(cfg) -> dict:
     """Return canonical identity fields that must match when resuming a run."""
     return {
@@ -423,6 +433,7 @@ def validate_run_resume_state(
     resume_file: Path | None = None,
     ckpt_root: Path | None = None,
     require_ckpt_root_target: Path | None = None,
+    is_global_zero: bool = True,
 ) -> dict:
     """Fail-loud guardrail validating ``fresh`` vs. ``resume`` state before training or data download."""
     mode = str(resume_mode).strip().lower()
@@ -447,7 +458,10 @@ def validate_run_resume_state(
     max_epochs = int(cfg.trainer.max_epochs)
 
     if mode == "fresh":
-        existing = _find_existing_run_artifacts(run_dir)
+        # In multi-GPU DDP (e.g. Kaggle T4 x2), rank 0 validates fresh state and writes
+        # resume_meta.json / config.yaml before Lightning spawns worker ranks (> 0), which
+        # re-enter main() and must not trip over the metadata rank 0 just wrote.
+        existing = _find_existing_run_artifacts(run_dir) if is_global_zero else []
         if existing:
             listed = "\n  - ".join(str(p) for p in existing)
             raise FileExistsError(

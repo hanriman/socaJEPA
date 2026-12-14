@@ -26,6 +26,7 @@ from utils import (
     DebugArtifactCleanupCallback,
     PlanningEvalCallback,
     ResumeCheckpoint,
+    is_global_zero_process,
     validate_run_resume_state,
     write_resume_metadata,
 )
@@ -326,30 +327,33 @@ def run(cfg):
 
     resume_file = run_dir / "lightning_resume" / "last.ckpt"
     resume_mode = str(cfg.get("resume_mode", "fresh"))
+    is_rank_zero = is_global_zero_process()
     guard_info = validate_run_resume_state(
         run_dir,
         cfg,
         resume_mode=resume_mode,
         resume_file=resume_file,
+        is_global_zero=is_rank_zero,
     )
-    if guard_info["mode"] == "resume":
-        logging.info(
-            f"RESUMING {cfg.output_model_name} (seed={cfg.seed}) from epoch={guard_info['epoch']}, "
-            f"global_step={guard_info['global_step']} -> {resume_file}"
-        )
-    else:
-        logging.info(f"STARTING FRESH {cfg.output_model_name} (seed={cfg.seed}) -> {run_dir}")
+    if is_rank_zero:
+        if guard_info["mode"] == "resume":
+            logging.info(
+                f"RESUMING {cfg.output_model_name} (seed={cfg.seed}) from epoch={guard_info['epoch']}, "
+                f"global_step={guard_info['global_step']} -> {resume_file}"
+            )
+        else:
+            logging.info(f"STARTING FRESH {cfg.output_model_name} (seed={cfg.seed}) -> {run_dir}")
 
-    run_dir.mkdir(parents=True, exist_ok=True)
-    with open(run_dir / "config.yaml", "w") as f:
-        OmegaConf.save(cfg, f)
-    write_resume_metadata(run_dir, cfg)
-    norm_file = run_dir / "normalizer.pt"
-    if guard_info["mode"] == "fresh" or not norm_file.is_file():
-        normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
-        logging.info(f"Saved training normalizer artifact to {normalizer_path}")
-    else:
-        logging.info(f"Preserving existing training normalizer artifact at {norm_file}")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        with open(run_dir / "config.yaml", "w") as f:
+            OmegaConf.save(cfg, f)
+        write_resume_metadata(run_dir, cfg)
+        norm_file = run_dir / "normalizer.pt"
+        if guard_info["mode"] == "fresh" or not norm_file.is_file():
+            normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
+            logging.info(f"Saved training normalizer artifact to {normalizer_path}")
+        else:
+            logging.info(f"Preserving existing training normalizer artifact at {norm_file}")
 
     lr_callback = pl.pytorch.callbacks.LearningRateMonitor(logging_interval="step")
     raw_mirror_dir = cfg.get("resume_mirror_dir", None)

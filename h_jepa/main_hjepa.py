@@ -26,6 +26,8 @@ from utils import (
     DebugArtifactCleanupCallback,
     PlanningEvalCallback,
     ResumeCheckpoint,
+    validate_run_resume_state,
+    write_resume_metadata,
 )
 from final_probing_decoding_eval import FinalProbingDecodingEvalCallback
 from data import (
@@ -77,33 +79,22 @@ class GradClipModule(spt.Module):
 
 
 class ResumableManager(spt.Manager):
-    """spt.Manager that resumes from the run dir's `ResumeCheckpoint` file.
+    """spt.Manager enforcing explicit ``fresh`` vs. ``resume`` checkpoint loading."""
 
-    With `resume_file` set, any start (new job id or SLURM requeue) loads it with full state
-    when it exists and otherwise starts fresh (from `ckpt_path` if given). spt's own requeue
-    index is never used then: it is keyed by SLURM job id, so a second run inside the same job
-    would restore the first run's state. With `resume_file=None`, spt decides, except that a
-    requeue preempted before spt's first epoch-end checkpoint starts fresh instead of raising.
-    """
-
-    def __init__(self, *args, resume_file: Path | None, **kwargs):
+    def __init__(self, *args, resume_file: Path | None, resume_mode: str = "fresh", **kwargs):
         super().__init__(*args, **kwargs)
         self.resume_file = None if resume_file is None else Path(resume_file)
+        self.resume_mode = str(resume_mode).strip().lower()
 
     def _resolve_load_path(self, run_dir):
-        if self.resume_file is not None:
-            if self.resume_file.is_file():
-                logging.info(f"Resuming full training state from {self.resume_file}")
-                return str(self.resume_file), False
-            logging.info(f"No resume file at {self.resume_file}; starting from ckpt_path={self.ckpt_path}")
-            return (str(self.ckpt_path), self.weights_only) if self.ckpt_path else (None, None)
-        try:
-            return super()._resolve_load_path(run_dir)
-        except RuntimeError as e:
-            if "no last.ckpt" not in str(e):
-                raise
-            logging.warning(f"Requeue with nothing to resume from; starting fresh ({e})")
-            return None, None
+        if self.resume_mode == "resume":
+            if self.resume_file is None or not self.resume_file.is_file():
+                raise FileNotFoundError(
+                    f"RESUME_MODE='resume' requires checkpoint at {self.resume_file}."
+                )
+            logging.info(f"Resuming full training state from {self.resume_file}")
+            return str(self.resume_file), False
+        return (str(self.ckpt_path), self.weights_only) if self.ckpt_path else (None, None)
 
 
 def _build_hjepa_optimizer_factory(model, cfg):
@@ -333,11 +324,32 @@ def run(cfg):
         from lightning.pytorch.loggers import CSVLogger
         logger = CSVLogger(save_dir=str(run_dir), name="lightning_logs")
 
+    resume_file = run_dir / "lightning_resume" / "last.ckpt"
+    resume_mode = str(cfg.get("resume_mode", "fresh"))
+    guard_info = validate_run_resume_state(
+        run_dir,
+        cfg,
+        resume_mode=resume_mode,
+        resume_file=resume_file,
+    )
+    if guard_info["mode"] == "resume":
+        logging.info(
+            f"RESUMING {cfg.output_model_name} (seed={cfg.seed}) from epoch={guard_info['epoch']}, "
+            f"global_step={guard_info['global_step']} -> {resume_file}"
+        )
+    else:
+        logging.info(f"STARTING FRESH {cfg.output_model_name} (seed={cfg.seed}) -> {run_dir}")
+
     run_dir.mkdir(parents=True, exist_ok=True)
     with open(run_dir / "config.yaml", "w") as f:
         OmegaConf.save(cfg, f)
-    normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
-    logging.info(f"Saved training normalizer artifact to {normalizer_path}")
+    write_resume_metadata(run_dir, cfg)
+    norm_file = run_dir / "normalizer.pt"
+    if guard_info["mode"] == "fresh" or not norm_file.is_file():
+        normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
+        logging.info(f"Saved training normalizer artifact to {normalizer_path}")
+    else:
+        logging.info(f"Preserving existing training normalizer artifact at {norm_file}")
 
     lr_callback = pl.pytorch.callbacks.LearningRateMonitor(logging_interval="step")
     raw_mirror_dir = cfg.get("resume_mirror_dir", None)
@@ -372,7 +384,6 @@ def run(cfg):
         ),
     )
 
-    resume_file = run_dir / "lightning_resume" / "last.ckpt"
     resume_mirror_file = mirror_dir / "lightning_resume" / "last.ckpt" if mirror_dir else None
     resume_every = cfg.get("resume_every_n_steps", 2000)
     resume_callbacks = (
@@ -416,7 +427,8 @@ def run(cfg):
         manager_ckpt_path = None
 
     manager = ResumableManager(
-        resume_file=resume_file if resume_every else None,
+        resume_file=resume_file if (resume_every and resume_mode == "resume") else None,
+        resume_mode=resume_mode,
         trainer=trainer,
         module=world_model,
         data=data_module,

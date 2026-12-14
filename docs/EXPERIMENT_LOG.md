@@ -4,10 +4,24 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-14 — Reorganize Colab into Per-Env `<env>_{train,eval}.ipynb` (`VAL_ONLY=1`) & Move Full FourRoom to Colab `L4`
+
+### Motivation & Changes
+1. **Eliminate `16-mixed` / DDP Precision Confounder on FourRoom ([spec.md](spec.md), [experiment_design.md](experiment_design.md), [README.md](../README.md)):**
+   - Moved all 7 full FourRoom training runs (Stages 0–2) from Kaggle `T4 x2` (`16-mixed` + `SyncBatchNorm`) to **Colab `L4`** (`bf16-mixed`, single-GPU `batch_size = 128`), matching upstream `H-JEPA 2` (`Uniform-256`) and Push-T / Cube / AntMaze precision identically. Kaggle `T4 x2` remains reserved strictly for `notebooks/kaggle/test/`.
+2. **Per-Environment `<env>_train.ipynb` + `<env>_eval.ipynb` (`notebooks/colab/{fourroom,pusht,cube,antmaze}/`) & `VAL_ONLY=1` Downloads ([download_datasets.sh](../scripts/download_datasets.sh)):**
+   - Split all Colab workflows into dedicated `<env>_train.ipynb` (`L4`, profiling + training + dashboard) and `<env>_eval.ipynb` (`T4` or `L4`, multi-model/seed `EVAL_MODELS × SEEDS` 50-task planning, X-ray, split overlays, plus RQ4 OOD `d=0..5` in `fourroom_eval.ipynb`).
+   - Added `VAL_ONLY=1` to `scripts/download_datasets.sh` (plus Drive `val_cache/` caching for Cube) so `<env>_eval.ipynb` skips multi-GB training `.h5` downloads.
+3. **Fail-Loud Resume & Artifact Guardrail ([utils.py](../h_jepa/utils.py), [main_hjepa.py](../h_jepa/main_hjepa.py), [check_resume_guardrail.py](../h_jepa/scripts/check_resume_guardrail.py)):**
+   - Replaced silent fresh-start fallback with explicit binary `resume_mode` (`"fresh"` vs. `"resume"` only, rejecting `"auto"`).
+   - Added a dedicated pre-flight guardrail cell in all 4 `<env>_train.ipynb` notebooks running **after repo clone / `.venv` setup and before HDF5 download**, strictly asserting Drive mount + `DATA_DIR/ckpts` symlink, rejecting clobbering in `"fresh"` mode, and verifying `last.ckpt` readability, `normalizer.pt`, `resume_meta.json` config fingerprint, and non-completed epoch state in `"resume"` mode.
+
+---
+
 ## 2026-12-13 — Stage-0 Gate-1 T4 Profile & Official `Uniform-256` Baseline Calibration (`20261213_192259`)
 
 ### Empirical Results (`outputs/kaggle/stage0/socaJEPA_fourroom_stage0_fourroom_hjepa_l2_soca96_s42_20261213_192259`)
-Ran [fourroom_stage0_gate.ipynb](../notebooks/kaggle/fourroom_stage0_gate.ipynb) with `SKIP_TRAINING=True` on Kaggle `T4 x2`:
+Ran `fourroom_stage0_gate.ipynb` *(subsequently replaced by Colab [fourroom_{train,eval}.ipynb](../notebooks/colab/fourroom/fourroom_train.ipynb))* with `SKIP_TRAINING=True` on Kaggle `T4 x2`:
 
 1. **Gate 1 — Matched-Batch T4 `fp16` (`bs=64`) Profile (`stage0_t4_profile.json`):**
    - `Uniform-256` (`fourroom_hjepa_l2`): `16.48M` params · `3.395 GFLOPs` · `602.97 ms/step` · `9.590 GB` alloc (`9.799 GB` reserved)
@@ -35,9 +49,9 @@ Ran [fourroom_stage0_gate.ipynb](../notebooks/kaggle/fourroom_stage0_gate.ipynb)
 3. **H2 Boltzmann IDM-Confidence Weighting ([coarse_idm.py](../h_jepa/models/socajepa/coarse_idm.py), [hjepa_utils.py](../h_jepa/hjepa_utils.py)):**
    - Weighted per-transition H2 KL loss by detached, mean-1-normalized Boltzmann confidence $c_{b,t} = \text{sg}(B(T-1)\,\text{softmax}(-\beta\,e_{b,t}/\max(\bar{e}, 10^{-3})))$ (`confidence_beta = 1.0`) so wall-bump and distractor-hijacked transitions are suppressed without changing `lambda_gaze = 0.02` scale; added logging for `idm_motion_scale_level1` and `gaze_conf_eff_frac_level1`, fixed `"validate"` stage health logging, and logged isolated `pixel_embed_1` health + `erank_z_fused`.
 4. **Kaggle Multi-Session Resume Mirroring, Colab Local SSD Storage & Scoped SHA256 Verification ([utils.py](../h_jepa/utils.py), [download_datasets.sh](../scripts/download_datasets.sh), 6 notebooks):**
-   - Added atomic checkpoint mirroring (`resume_mirror_dir` in base YAMLs, `ModelObjectCallBack`, `ResumeCheckpoint`, and `RESUME_FROM_DIR`/`RESUME_MIRROR_DIR` in [fourroom_stage0_gate.ipynb](../notebooks/kaggle/fourroom_stage0_gate.ipynb) & [fourroom_soca_train.ipynb](../notebooks/kaggle/fourroom_soca_train.ipynb)).
-   - Updated Colab notebooks ([pusht_soca_l2.ipynb](../notebooks/colab/pusht_soca_l2.ipynb), [cube_soca_l2.ipynb](../notebooks/colab/cube_soca_l2.ipynb), [antmaze_soca_l2.ipynb](../notebooks/colab/antmaze_soca_l2.ipynb)) to stage HDF5 datasets on local SSD (`DATA_DIR = /content/hjepa_data`, `ckpts` symlinked to Drive) and added `Uniform-256` Baseline Calibration cells.
-   - Scoped `sha256sum` checks in `download_datasets.sh` per `$env`, added `.pt` trajectory support + `distractor_mean_xy` + `health_pixel` + Push-T `block_recall_goal_{exact,r1}` to [probe_latents.py](../h_jepa/scripts/probe_latents.py), upgraded `plot_ood_distractor_curve` in [plot_notebook_summary.py](../h_jepa/scripts/plot_notebook_summary.py) to a 3-panel RQ4 figure, and skipped redundant `multicolor` `d <= 1` in [fourroom_soca_ood_eval.ipynb](../notebooks/kaggle/fourroom_soca_ood_eval.ipynb).
+   - Added atomic checkpoint mirroring (`resume_mirror_dir` in base YAMLs, `ModelObjectCallBack`, `ResumeCheckpoint`, and `RESUME_FROM_DIR`/`RESUME_MIRROR_DIR` in `fourroom_stage0_gate.ipynb` & `fourroom_soca_train.ipynb`).
+   - Updated Colab notebooks (`{pusht,cube,antmaze}`, subsequently organized into `{fourroom,pusht,cube,antmaze}/<env>_{train,eval}.ipynb`) to stage HDF5 datasets on local SSD (`DATA_DIR = /content/hjepa_data`, `ckpts` symlinked to Drive) and added `Uniform-256` baseline calibration.
+   - Scoped `sha256sum` checks in `download_datasets.sh` per `$env`, added `.pt` trajectory support + `distractor_mean_xy` + `health_pixel` + Push-T `block_recall_goal_{exact,r1}` to [probe_latents.py](../h_jepa/scripts/probe_latents.py), upgraded `plot_ood_distractor_curve` in [plot_notebook_summary.py](../h_jepa/scripts/plot_notebook_summary.py) to a 3-panel RQ4 figure, and skipped redundant `multicolor` `d <= 1` in `fourroom_soca_ood_eval.ipynb`.
 5. **Regression Tests & Verification ([test_socajepa.py](../h_jepa/tests/test_socajepa.py)):**
    - Added 6 targeted regression tests covering single-pass `GradScaler` unscaling, Boltzmann H2 weighting, `HF ViT` `mask_token` freeze, atomic checkpoint mirroring, `.pt` OOD probing, and the 3-panel RQ4 plot.
 
@@ -64,7 +78,7 @@ Ran [fourroom_stage0_gate.ipynb](../notebooks/kaggle/fourroom_stage0_gate.ipynb)
    - **Fix:** Set `init_motion_scale: 0.0` for Visual AntMaze (`camera_name: back`), raised `ValueError` if `lambda_idm == 0` with `lambda_gaze > 0`, and reverted `nn.SyncBatchNorm` -> `BatchNorm1d` before saving `*_object.ckpt`.
 5. **Probing & Dashboard Metric Validity ([probe_latents.py](../h_jepa/scripts/probe_latents.py), [plot_notebook_summary.py](../h_jepa/scripts/plot_notebook_summary.py)):**
    - **Fix:** Fold-standardized & NaN-filtered `_ridge_groupkfold_r2`, read exact terminal `goal_idx = off + length - 1`, loaded normalized `proprio` for AntMaze `FusionEncoder` probing, disabled geometrically invalid global-xy recall on AntMaze/Cube (adding camera-agnostic `gaze_entropy` / `top8_mass`), aggregated `distractor_split_rate` across all active distractors with exact `d/64` chance + `distractor_recall_any`, and fixed `plot_xray_and_eval` / `plot_ood_distractor_curve`.
-6. **FourRoom Blue vs. Multi-Color OOD Protocol ([generate_fourroom_eval_tasks.py](../h_jepa/scripts/generate_fourroom_eval_tasks.py), [fourroom_l2.yaml](../h_jepa/config/eval/fourroom_l2.yaml), [fourroom_soca_ood_eval.ipynb](../notebooks/kaggle/fourroom_soca_ood_eval.ipynb)):**
+6. **FourRoom Blue vs. Multi-Color OOD Protocol ([generate_fourroom_eval_tasks.py](../h_jepa/scripts/generate_fourroom_eval_tasks.py), [fourroom_l2.yaml](../h_jepa/config/eval/fourroom_l2.yaml), [fourroom_eval.ipynb](../notebooks/colab/fourroom/fourroom_eval.ipynb)):**
    - **Fix:** Separated `blue` (`world.distractor_colors=[[0,114,178]]`) vs. `multicolor` OOD sweeps under non-colliding stems (`fourroom_tp35_ood_{blue,multicolor}_*`) and writable `OUTPUT_DIR` paths. Also replaced bare `subprocess.run` in [pusht_10k_smoke_test.ipynb](../notebooks/kaggle/test/pusht_10k_smoke_test.ipynb) with `run_cmd`.
 7. **Sync & Verification:** Synchronized [spec.md](spec.md) and [README.md](../README.md); added 7 regression tests in [test_socajepa.py](../h_jepa/tests/test_socajepa.py) (`42/42` pytest tests passing; `8/8` notebooks AST-validated).
 
@@ -90,7 +104,7 @@ Decoupling `(scout, gaze_head, coarse_idm)` into `"level1_soca_gaze"` (`lr=1e-3`
 1. **Qualitative Overlays (`*_gaze_heatmap.png`, `*_splits.png`):** Single-frame `GazeHead` allocates `77–97%` of probability mass onto the red agent cell on both live $o_t$ and static goal $o_{\text{goal}}$ frames (ignoring the blue distractor), with remaining fine splits covering the central wall/doorway cross.
 2. **Gate #3 (`SADL status = "O"`, `f_H = 0.005`, `cos_H = 0.995`) Must Be Calibrated Against Official `Uniform-256`:** Because upstream `H-JEPA 2` uses `BatchNorm1d(2048)` heads on an uncentered ViT `[CLS]` token, official `Uniform-256` itself may exhibit `status = "O"` (`f_H ≈ 0`) even at `81.3%` planning SR.
 3. **Notebook & Plot Updates:**
-   - Added a **Baseline Calibration (`Uniform-256` X-Ray & Optional Planning Eval)** cell plus `RUN_BASELINE_XRAY`, `RUN_BASELINE_PLANNING_EVAL`, `BASELINE_NUM_EVAL`, and `SKIP_TRAINING` toggles to [fourroom_stage0_gate.ipynb](../notebooks/kaggle/fourroom_stage0_gate.ipynb) so we can probe official `H-JEPA 2` (`Uniform-256` seed `42`) before launching the 8.8h full Stage-0 training run.
+   - Added a **Baseline Calibration (`Uniform-256` X-Ray & Optional Planning Eval)** cell plus `RUN_BASELINE_XRAY`, `RUN_BASELINE_PLANNING_EVAL`, `BASELINE_NUM_EVAL`, and `SKIP_TRAINING` toggles to `fourroom_stage0_gate.ipynb` so we can probe official `H-JEPA 2` (`Uniform-256` seed `42`) before launching full Stage-0 training.
    - Merged overlapping `twinx` legends in [plot_notebook_summary.py](../h_jepa/scripts/plot_notebook_summary.py) (`plot_train_dashboard` and `plot_diagnostics_detail`).
 
 ---

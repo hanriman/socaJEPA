@@ -1,4 +1,5 @@
 import copy
+import json
 import logging
 import shutil
 import threading
@@ -359,3 +360,178 @@ class PlanningEvalCallback(Callback):
         if trainer.is_global_zero:
             self._run_eval(trainer, pl_module, trainer.current_epoch + 1)
         trainer.strategy.barrier("planning_eval_final_end")
+
+
+RESUME_META_FILENAME = "resume_meta.json"
+VALID_RESUME_MODES = ("fresh", "resume")
+
+
+def build_run_fingerprint(cfg) -> dict:
+    """Return canonical identity fields that must match when resuming a run."""
+    return {
+        "env": str(cfg.env),
+        "output_model_name": str(cfg.output_model_name),
+        "seed": int(cfg.seed),
+        "img_size": int(cfg.img_size),
+        "patch_size": int(cfg.patch_size),
+        "encoder_type": str(cfg.level1.encoder.type),
+        "encoder_mode": str(cfg.level1.encoder.get("mode", "uniform")),
+        "batch_size": int(cfg.loader.batch_size),
+        "devices": str(cfg.trainer.devices),
+        "precision": str(cfg.trainer.precision),
+        "use_proprio": bool(cfg.level1.wm.get("use_proprio", False)),
+    }
+
+
+def write_resume_metadata(run_dir: Path, cfg) -> Path:
+    """Atomically persist run fingerprint & target max_epochs to ``resume_meta.json``."""
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = run_dir / RESUME_META_FILENAME
+    payload = {
+        "fingerprint": build_run_fingerprint(cfg),
+        "max_epochs": int(cfg.trainer.max_epochs),
+    }
+    tmp = meta_path.with_name(meta_path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    tmp.replace(meta_path)
+    return meta_path
+
+
+def _find_existing_run_artifacts(run_dir: Path) -> list[Path]:
+    """Return existing training/resume artifacts under ``run_dir`` (ignoring ``hydra/``)."""
+    run_dir = Path(run_dir)
+    if not run_dir.exists():
+        return []
+    found: list[Path] = []
+    for candidate in (
+        run_dir / "lightning_resume" / "last.ckpt",
+        run_dir / RESUME_META_FILENAME,
+        run_dir / "spt" / "metrics.csv",
+    ):
+        if candidate.is_file():
+            found.append(candidate)
+    found.extend(sorted(p for p in run_dir.glob("*_object.ckpt") if p.is_file()))
+    return found
+
+
+def validate_run_resume_state(
+    run_dir: Path,
+    cfg,
+    *,
+    resume_mode: str,
+    resume_file: Path | None = None,
+    ckpt_root: Path | None = None,
+    require_ckpt_root_target: Path | None = None,
+) -> dict:
+    """Fail-loud guardrail validating ``fresh`` vs. ``resume`` state before training or data download."""
+    mode = str(resume_mode).strip().lower()
+    if mode not in VALID_RESUME_MODES:
+        raise ValueError(
+            f"Invalid resume_mode={resume_mode!r}. Expected strictly one of {VALID_RESUME_MODES} (no 'auto' mode)."
+        )
+
+    if require_ckpt_root_target is not None:
+        if ckpt_root is None:
+            raise RuntimeError("ckpt_root must be provided when require_ckpt_root_target is set.")
+        ckpt_root_p = Path(ckpt_root)
+        target_p = Path(require_ckpt_root_target)
+        if not ckpt_root_p.is_symlink() or ckpt_root_p.resolve() != target_p.resolve():
+            raise RuntimeError(
+                f"{ckpt_root_p} must be a symlink resolving to {target_p} so checkpoints persist to Google Drive."
+            )
+
+    run_dir = Path(run_dir)
+    resume_path = Path(resume_file) if resume_file is not None else run_dir / "lightning_resume" / "last.ckpt"
+    current_fp = build_run_fingerprint(cfg)
+    max_epochs = int(cfg.trainer.max_epochs)
+
+    if mode == "fresh":
+        existing = _find_existing_run_artifacts(run_dir)
+        if existing:
+            listed = "\n  - ".join(str(p) for p in existing)
+            raise FileExistsError(
+                f"RESUME_MODE='fresh' refused to overwrite existing run artifacts in {run_dir}:\n"
+                f"  - {listed}\n"
+                "Set RESUME_MODE='resume' to continue this run, or archive/delete the prior run directory."
+            )
+        return {
+            "mode": "fresh",
+            "run_dir": str(run_dir),
+            "fingerprint": current_fp,
+            "max_epochs": max_epochs,
+        }
+
+    # mode == "resume"
+    if not resume_path.is_file() or resume_path.stat().st_size == 0:
+        raise FileNotFoundError(
+            f"RESUME_MODE='resume' requires an existing non-empty checkpoint at {resume_path}."
+        )
+
+    norm_path = run_dir / "normalizer.pt"
+    if not norm_path.is_file():
+        raise FileNotFoundError(
+            f"Missing required normalizer artifact {norm_path} for RESUME_MODE='resume'."
+        )
+
+    meta_path = run_dir / RESUME_META_FILENAME
+    cfg_path = run_dir / "config.yaml"
+    saved_max_epochs = None
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text())
+        saved_fp = dict(meta["fingerprint"])
+        saved_max_epochs = meta.get("max_epochs")
+    elif cfg_path.is_file():
+        saved_cfg = OmegaConf.load(cfg_path)
+        saved_fp = build_run_fingerprint(saved_cfg)
+        saved_max_epochs = int(saved_cfg.trainer.max_epochs)
+    else:
+        raise FileNotFoundError(
+            f"Missing {meta_path} (and fallback {cfg_path}) in {run_dir}; cannot verify resume provenance."
+        )
+
+    mismatches = [
+        f"{k}: saved={saved_fp.get(k)!r} != current={current_fp.get(k)!r}"
+        for k in current_fp
+        if saved_fp.get(k) != current_fp.get(k)
+    ]
+    if mismatches:
+        raise ValueError(
+            f"Resume config fingerprint mismatch for {run_dir}:\n  " + "\n  ".join(mismatches)
+        )
+
+    try:
+        ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+    except Exception as exc:
+        raise RuntimeError(f"Corrupt or unreadable resume checkpoint {resume_path}: {exc}") from exc
+
+    required_keys = {"state_dict", "optimizer_states", "epoch", "global_step"}
+    if not isinstance(ckpt, dict) or not required_keys.issubset(ckpt.keys()):
+        raise RuntimeError(
+            f"Invalid resume checkpoint {resume_path}: missing required keys {sorted(required_keys)}."
+        )
+    if not ckpt["state_dict"] or not ckpt["optimizer_states"]:
+        raise RuntimeError(
+            f"Invalid resume checkpoint {resume_path}: empty state_dict or optimizer_states."
+        )
+
+    ckpt_epoch = int(ckpt["epoch"])
+    ckpt_step = int(ckpt["global_step"])
+    final_obj = run_dir / f"{cfg.output_model_name}_object.ckpt"
+    extending_epochs = saved_max_epochs is not None and max_epochs > int(saved_max_epochs)
+    if ckpt_epoch >= max_epochs or (final_obj.is_file() and not extending_epochs):
+        raise RuntimeError(
+            f"Run already completed (epoch={ckpt_epoch}/{max_epochs}, final_obj_exists={final_obj.is_file()}). "
+            "Run <env>_eval.ipynb instead (or increase MAX_EPOCHS)."
+        )
+
+    return {
+        "mode": "resume",
+        "run_dir": str(run_dir),
+        "resume_file": str(resume_path),
+        "ckpt_mb": round(resume_path.stat().st_size / (1024 * 1024), 2),
+        "epoch": ckpt_epoch,
+        "global_step": ckpt_step,
+        "max_epochs": max_epochs,
+        "fingerprint": current_fp,
+    }

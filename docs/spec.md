@@ -94,7 +94,7 @@ Forward passes see bit-exact native `P×P` patches ($\tilde{x}_{i,c} \equiv x_{i
 
 ### 4.1 Controlled 4-Arm Model Ladder (`H-JEPA L2` Everywhere)
 
-All four arms share the upstream `H-JEPA L2` objective (`SIGReg`), `BatchNorm1d(2048)` heads, data loader, AR dynamics predictors, Level-2 hierarchy, and 2-level hierarchical planner. Remaining documented differences between the downloaded official `Uniform-256` checkpoints and the `SocaViT` arms across **all four benchmarks** (FourRoom, Push-T, OGBench Cube, and Visual AntMaze) are noted explicitly for full transparency: `Uniform-256` uses HuggingFace `ViTModel` (learned absolute pos embeddings, `LayerNorm eps=1e-12`, single-GPU `bf16-mixed`, with unused `embeddings.mask_token` frozen via `requires_grad_(False)` for DDP safety without breaking checkpoint compatibility), whereas `Uniform-64` / `Random-Split-96` / `socaJEPA-96` share the identical `SocaViT` backbone (continuous 2D SR-RoPE, `LayerNorm eps=1e-6`, `16-mixed` + `SyncBatchNorm` across `T4 x2` on FourRoom; `bf16-mixed` on `L4` for Push-T/Cube/AntMaze), and `socaJEPA-96` adds the isolated `level1_soca_gaze` optimizer group (`lr=1e-3`, separate `clip_grad_norm_=1.0` after single-pass raw-optimizer `GradScaler` unscaling) for `(scout, gaze_head, coarse_idm)`.
+All four arms share the upstream `H-JEPA L2` objective (`SIGReg`), `BatchNorm1d(2048)` heads, data loader, AR dynamics predictors, Level-2 hierarchy, and 2-level hierarchical planner. Remaining documented differences between the downloaded official `Uniform-256` checkpoints and the `SocaViT` arms across **all four benchmarks** (FourRoom, Push-T, OGBench Cube, and Visual AntMaze) are noted explicitly for full transparency: `Uniform-256` uses HuggingFace `ViTModel` (learned absolute pos embeddings, `LayerNorm eps=1e-12`, single-GPU `bf16-mixed`, with unused `embeddings.mask_token` frozen via `requires_grad_(False)` for DDP safety without breaking checkpoint compatibility), whereas `Uniform-64` / `Random-Split-96` / `socaJEPA-96` share the identical `SocaViT` backbone (continuous 2D SR-RoPE, `LayerNorm eps=1e-6`, and **exact single-GPU `bf16-mixed` `bs=128` on Colab `L4` across all 4 benchmarks**, eliminating the `16-mixed` + `SyncBatchNorm` precision/DDP confounder while reserving Kaggle `T4 x2` `16-mixed` for fast mini smoke tests and T4 profiling), and `socaJEPA-96` adds the isolated `level1_soca_gaze` optimizer group (`lr=1e-3`, separate `clip_grad_norm_=1.0` after single-pass raw-optimizer `GradScaler` unscaling) for `(scout, gaze_head, coarse_idm)`.
 
 | Model Arm | Tokens $N$ (excl. `[CLS]`) | Tokenizer | Training Cost | Confounder Isolated |
 | --- | --- | --- | --- | --- |
@@ -109,7 +109,7 @@ Main-table runs use upstream H-JEPA's exact **3 seeds (`{42, 43, 44}`)** with **
 
 | Benchmark | Config & Platform | Resolution (`img` / `patch`), Epochs | Official `H-JEPA 2` Ref SR% | Arms Run | Primary Focus Behavior Tested |
 | --- | --- | --- | :---: | --- | --- |
-| **FourRoomDistractors** | `fourroom_hjepa_l2`, Kaggle (`T4 x2`) | `224×224` / `14 px`, `7 ep` | `81.3 ± 6.7%` | `Uniform-256` (dl 3s), `socaJEPA-96` (3s), `Uniform-64` & `Random-Split-96` (s42) | Agent ball + doorways; distractor suppression |
+| **FourRoomDistractors** | `fourroom_hjepa_l2`, Colab (`L4`) *(T4 mini smoke only)* | `224×224` / `14 px`, `7 ep` | `81.3 ± 6.7%` | `Uniform-256` (dl 3s), `socaJEPA-96` (3s), `Uniform-64` & `Random-Split-96` (s42) | Agent ball + doorways; distractor suppression |
 | **Push-T** | `pusht_hjepa_l2`, Colab (`L4`) | `224×224` / `14 px`, `9 ep` | `45.3 ± 1.3%` | `Uniform-256` (dl 3s), `socaJEPA-96` (3s), `Uniform-64` & `Random-Split-96` (s42) | **2-region split:** moving pusher + untouched T-block ($20^\circ$ orientation) |
 | **OGBench Cube** | `cube_hjepa_l2`, Colab (`L4`) | `224×224` / `14 px`, `8 ep` | `47.3 ± 2.7%` | `Uniform-256` (dl 3s), `socaJEPA-96` (3s) | **2-region split:** robot end-effector + cube prior to grasp |
 | **Visual AntMaze** | `ant_hjepa_l2`, Colab (`L4`) | `64×64` / `4 px`, `5 ep` (`L1 proprio=true`) | `39.3 ± 3.7%` | `Uniform-256` (dl 3s), `socaJEPA-96` (3s) | Fine ant body/leg pose + coarse corridor geometry |
@@ -122,13 +122,13 @@ Each component ablation is placed on the single benchmark that directly exercise
 
 | # | Ablation Variant | Change vs. `socaJEPA-96` | Tokens $N$ | Environment & Platform | Research Question / Hypothesis Tested |
 | :---: | --- | --- | :---: | --- | --- |
-| 1 | **QuadTree-A Replace** | Drop the 8 split coarse parents | `88` | FourRoom `L2` (Kaggle `T4 x2`) | RQ3: Does keeping all 64 coarse cells preserve thin maze walls & planning? |
-| 2 | **STE-Only (`No H1/H2 IDM`)** | $\lambda_{\text{IDM}} = \lambda_{\text{gaze}} = 0$ | `96` | FourRoom `L2` (Kaggle `T4 x2`) | RQ2/RQ4: Does Coarse IDM prevent distractor lock-on and speed agent convergence? |
+| 1 | **QuadTree-A Replace** | Drop the 8 split coarse parents | `88` | FourRoom `L2` (Colab `L4`) | RQ3: Does keeping all 64 coarse cells preserve thin maze walls & planning? |
+| 2 | **STE-Only (`No H1/H2 IDM`)** | $\lambda_{\text{IDM}} = \lambda_{\text{gaze}} = 0$ | `96` | FourRoom `L2` (Colab `L4`) | RQ2/RQ4: Does Coarse IDM prevent distractor lock-on and speed agent convergence? |
 | 3 | **IDM-Only (`No H3 STE`)** | Detach $p_i$ in STE bridge | `96` | Push-T `L2` (Colab `L4`) | RQ2: Does Push-T degrade without H3 stationary T-block discovery? |
 
 ### 4.4 Zero-Shot OOD Distractor Stress-Test Protocol (FourRoom)
 
-Evaluate frozen checkpoints zero-shot on FourRoom `L2` (Kaggle) under **uncontrollable distractors (`d0..d5`)** (3-seed `Uniform-256` & `socaJEPA-96`, plus seed-42 `Uniform-64`, `Random-Split-96`, and `STE-Only`):
+Evaluate frozen checkpoints zero-shot on FourRoom `L2` (Colab `L4` or Kaggle `T4 x2`) under **uncontrollable distractors (`d0..d5`)** (3-seed `Uniform-256` & `socaJEPA-96`, plus seed-42 `Uniform-64`, `Random-Split-96`, and `STE-Only`):
 
 * Separate **pure clutter-count scaling (`blue d=0..5`, matching the `d=1` training color via `world.distractor_colors=[[0,114,178]]`)** from **unseen multi-color distractors (`multicolor d>=2`, skipping visually identical `d <= 1` when `SKIP_REDUNDANT_MULTICOLOR_D01=True`)** using dedicated non-colliding trajectory stems (`fourroom_tp35_ood_{blue,multicolor}_*`) so official `d=1` eval trajectories are never overwritten.
 * Measure closed-loop planning success drop ($\Delta\text{SR}$) and run `probe_latents.py` directly on each OOD `.pt` trajectory file (`xray_ood_{color_mode}_d{d}.json`): fold-standardized episode-disjoint `GroupKFold-5` Ridge distractor leakage ($R^2$ on `distractor_mean_xy` and `distractor0_xy` in frozen $H$ and $Z_1$), **Distractor Split Rate** (fraction of $m=8$ splits wasted on active distractor cells vs. its exact `d/64` random chance), and **Any-Distractor Recall** (`12.5%` chance for $d=1$), rendered together in a **3-panel RQ4 figure** by `plot_ood_distractor_curve`. *(Push-T visual distractors are deferred to future work.)*
@@ -143,20 +143,20 @@ Evaluate frozen checkpoints zero-shot on FourRoom `L2` (Kaggle) under **uncontro
 * **Representation Health (Read-Only):** Fold-standardized, NaN-safe episode-disjoint `GroupKFold-5` Ridge probes (`xy`, `block_xy`, `block_ori`, `distractor0_xy`, `distractor_mean_xy`, probing full `FusionEncoder` `embed_1` with `proprio` on AntMaze), plus fixed-probe $\text{erank}(H)$, $\text{erank}(Z)$ (isolated pixel `pixel_embed_1` in trainer health + `erank_z_fused` and `health_pixel` in `probe_latents.py` when `FusionEncoder` is used), variation energy fraction $f_H$, mean off-diagonal cosine, and four-way seed status (`N/O/D/C`) following Sun et al. (2026) — logged in both `"val"` and `"validate"` stages at zero extra training cost. *(Probe/decoding scores inherit the upstream FourRoom split overlap described in §4.2; read them as decodability diagnostics, not held-out generalization.)*
 * **Gaze Emergence:** Verified non-zero H3 norm $\Vert{}\nabla_{g_\phi} \mathcal{L}_{\text{WM}}\Vert{}_{\text{H3}} > 0$ (checked with $\lambda_{\text{gaze}}=0$), 2D pixel-grid entity cell recall (`agent` + Push-T `block` on both live $o_t$ and true terminal goal $o_{\text{goal}}$), camera-agnostic `gaze_entropy` / `top8_mass` / `gaze_conf_eff_frac_level1` / `idm_motion_scale_level1`, multi-distractor `distractor_split_rate` (with exact `d/64` chance) & `distractor_recall_any`, and qualitative 3-tier split overlays.
 
-### Stage-0 Go/No-Go Gate (FourRoom `L2` on Kaggle `T4 x2`, Seed `42`)
+### Stage-0 Go/No-Go Gate (FourRoom `L2`: T4 Profile + Colab `L4` Seed `42`)
 
-Advance to Stage 1/Colab only after all five gates pass on FourRoom `L2`:
+Advance past Stage 0 only after all five gates pass on FourRoom `L2`:
 
-1. **Efficiency Win:** `socaJEPA-96` achieves strictly lower peak VRAM and faster ms/step & s/epoch than `Uniform-256` in a matched-batch profiling run on T4.
+1. **Efficiency Win:** `socaJEPA-96` achieves strictly lower peak VRAM and faster ms/step & s/epoch than `Uniform-256` in a matched-batch profiling run (verified on both Kaggle `T4` and Colab `L4`).
 2. **Dual Gradient Flow:** Both H1/H2 (`IDM -> KL`) and H3 (`STE`) deliver finite, non-zero gradients into $g_\phi$.
-3. **Healthy Latents (Calibrated vs. Official `Uniform-256`):** Read-only representation diagnostics confirm zero dimensional/complete collapse (`status not in {"D", "C"}`, $\cos_Z < 0.05$, matching or exceeding the verified `Uniform-256` anchor `erank(H)=42.67, erank(Z)=83.63, f_H=0.1538, status="O"` under upstream `BatchNorm1d(2048)` heads) under T4 `FP16`.
+3. **Healthy Latents (Calibrated vs. Official `Uniform-256`):** Read-only representation diagnostics confirm zero dimensional/complete collapse (`status not in {"D", "C"}`, $\cos_Z < 0.05$, matching or exceeding the verified `Uniform-256` anchor `erank(H)=42.67, erank(Z)=83.63, f_H=0.1538, status="O"` under upstream `BatchNorm1d(2048)` heads) under matching Colab `L4` `bf16-mixed`.
 4. **Emergent Lock-On:** Agent cell recall exceeds $5\times$ random chance ($> 62.5\%$) on both $o_t$ and single-frame $o_{\text{goal}}$.
 5. **Planning Integrity:** `socaJEPA-96` beats `Uniform-64` and `Random-Split-96` without wall-clipping artifacts and stays competitive with or beats downloaded `Uniform-256` `H-JEPA 2` (`81.3 ± 6.7%` paper anchor).
 
 ### Hardware Guardrails (`T4` / `L4`, No A100) & Expanded Run Budget
 
-* **Precision & AntMaze Watch-Item:** `FP16 + GradScaler` (`16-mixed`, unscaling raw underlying optimizer at most once inside `GradClipModule`) with DDP lockstep non-finite `all_reduce(MAX)` on Kaggle `T4 x2` (`sm_75`), native `bf16-mixed` on Colab `L4` (`sm_89`, matching upstream H-JEPA precision and fitting native `batch_size = 128` on 1 GPU); disable autocast (strict **FP32**) inside `Coarse IDM` softmax/Boltzmann confidence, `g_phi` logits/KL/Top-$m$, and `geom_pos_mlp`/SR-RoPE. *(AntMaze watch-item: with `init_motion_scale = 0.0` under a moving camera, monitor `idm_motion_scale_level1`, `gaze_conf_eff_frac_level1`, and `gaze_entropy_level1` to verify `act_mlp` grounding does not drift onto corridor walls.)*
-* **Kaggle `T4 x2` & Colab `L4` Storage / Resume:** Maintain exact `GLOBAL_BATCH_SIZE = 128` (`64/GPU` × 2, mandatory `SYNC_BATCHNORM = True` on Kaggle; `128` on single `L4` Colab), `RESUME_EVERY_N_STEPS = 2000`, Kaggle `resume_mirror_dir = /kaggle/working/resume` + `RESUME_FROM_DIR` restore for multi-session runs, and Colab local-SSD `DATA_DIR = /content/hjepa_data` with `ckpts -> DRIVE_ROOT/ckpts` symlink so HDF5 streaming stays off Drive FUSE while checkpoints persist automatically.
+* **Precision & AntMaze Watch-Item:** Native `bf16-mixed` on Colab `L4` (`sm_89`) across **all 4 full benchmarks** (matching upstream `H-JEPA 2` precision and fitting native `batch_size = 128` on 1 GPU); `FP16 + GradScaler` (`16-mixed`, unscaling raw underlying optimizer at most once inside `GradClipModule`) with DDP lockstep non-finite `all_reduce(MAX)` on Kaggle `T4 x2` (`sm_75`, used for mini smoke tests and T4 profiling); disable autocast (strict **FP32**) inside `Coarse IDM` softmax/Boltzmann confidence, `g_phi` logits/KL/Top-$m$, and `geom_pos_mlp`/SR-RoPE. *(AntMaze watch-item: with `init_motion_scale = 0.0` under a moving camera, monitor `idm_motion_scale_level1`, `gaze_conf_eff_frac_level1`, and `gaze_entropy_level1` to verify `act_mlp` grounding does not drift onto corridor walls.)*
+* **Colab `L4` & `T4` Storage / Fail-Loud Resume Guardrail:** Maintain exact `GLOBAL_BATCH_SIZE = 128` (`128` on single `L4` Colab; `64/GPU` × 2 + `SYNC_BATCHNORM = True` on Kaggle mini tests), `RESUME_EVERY_N_STEPS = 2000`, Colab local-SSD `DATA_DIR = /content/hjepa_data` with a hard-asserted `ckpts -> DRIVE_ROOT/ckpts` symlink so HDF5 streaming stays off Drive FUSE while checkpoints persist to Google Drive, explicit `resume_mode` (`"fresh"` vs. `"resume"` only — never `"auto"`, enforced both pre-download in `check_resume_guardrail.py` and in `main_hjepa.py` against `resume_meta.json` fingerprints and checkpoint integrity), and `VAL_ONLY=1` in `scripts/download_datasets.sh` (plus Drive `val_cache/` for `cube`) so `<env>_eval.ipynb` runs on cheaper `T4` or `L4` without downloading multi-GB training `.h5` files.
 * **Runtime Robustness (learned from Kaggle smoke tests):**
   * **DataLoader workers:** `multiprocessing_context="spawn"` whenever `num_workers > 0` (never `fork` after CUDA init → avoids `c10::TensorImpl` `SIGABRT` in val workers); column normalizers are top-level picklable `StandardizeTensor` objects; `NUM_WORKERS = 2` per GPU on Kaggle (`2 × 2` = 4 vCPUs), `4–6` on Colab `L4`; val workers capped at `2`.
   * **Notebook subprocesses:** every training/eval/probe call goes through a streaming `run_cmd()` (`Popen` + `stdout=PIPE, stderr=STDOUT`, drained line-by-line) — plain `subprocess.run` inheriting Jupyter's `fd 1` deadlocks once the 64 KB pipe fills (`0% CPU / 0% GPU` hang).
@@ -166,7 +166,7 @@ Advance to Stage 1/Colab only after all five gates pass on FourRoom `L2`:
 
 | Environment (Config, Platform) | Input (`img` / `patch`), Epochs | `Uniform-256` *(HF Download)* | `socaJEPA-96` *(Main, 3 seeds)* | Controls *(Seed `42`)* | Surgical Ablations *(Seed `42`)* | Zero-Shot OOD `d0..d5` | **Total Runs** |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **FourRoomDistractors** (`fourroom_hjepa_l2`, Kaggle `T4 x2`) | `224×224` / `14 px`, `7 ep` | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | **2** (`Uniform-64`, `Random-Split-96`) | **2** (`QuadTree-A 88`, `STE-Only`) | Eval only (`blue d=0..5` + `multicolor d=1,3,5`) | **7** |
+| **FourRoomDistractors** (`fourroom_hjepa_l2`, Colab `L4`) | `224×224` / `14 px`, `7 ep` | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | **2** (`Uniform-64`, `Random-Split-96`) | **2** (`QuadTree-A 88`, `STE-Only`) | Eval only (`blue d=0..5` + `multicolor d>=2`) | **7** |
 | **Push-T** (`pusht_hjepa_l2`, Colab `L4`) | `224×224` / `14 px`, `9 ep` | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | **2** (`Uniform-64`, `Random-Split-96`) | **1** (`IDM-Only`) | — | **6** |
 | **OGBench Cube** (`cube_hjepa_l2`, Colab `L4`) | `224×224` / `14 px`, `8 ep` | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | — | — | — | **3** |
 | **Visual AntMaze** (`ant_hjepa_l2`, Colab `L4`) | `64×64` / `4 px`, `5 ep` *(fast)* | **0** *(dl `42,43,44` + profile)* | **3** (`42,43,44`) | — | — | — | **3** |
@@ -176,15 +176,15 @@ Advance to Stage 1/Colab only after all five gates pass on FourRoom `L2`:
 
 | Stage | Environment | Platform | Exact Runs Executed | New Runs |
 | --- | --- | --- | --- | :---: |
-| **Stage 0** *(Gate)* | **FourRoomDistractors** | Kaggle `T4 x2` | Download `Uniform-256` (`42`) + T4 VRAM/speed profile; train `Uniform-64` (`42`), `Random-Split-96` (`42`), `socaJEPA-96` (`42`) | **3** |
-| **Stage 1** *(Ablations)* | **FourRoomDistractors** | Kaggle `T4 x2` | Seed `42`: `QuadTree-A (88)`, `STE-Only` *(reuses Stage-0 `socaJEPA-96` seed `42`)* | **2** |
+| **Stage 0** *(Gate)* | **FourRoomDistractors** | Kaggle `T4` *(Profile)* + Colab `L4` *(Full)* | T4/L4 VRAM & speed profile + `Uniform-256` (`42`) calib; train `Uniform-64` (`42`), `Random-Split-96` (`42`), `socaJEPA-96` (`42`) on Colab `L4` (`bf16-mixed`, `bs=128`) | **3** |
+| **Stage 1** *(Ablations)* | **FourRoomDistractors** | Colab `L4` | Seed `42`: `QuadTree-A (88)`, `STE-Only` *(reuses Stage-0 `socaJEPA-96` seed `42`)* | **2** |
 | **Stage 1** *(Ablations)* | **Push-T** | Colab `L4` | Seed `42`: `socaJEPA-96`, `Uniform-64`, `Random-Split-96`, `IDM-Only` | **4** |
-| **Stage 2** *(Main 3-Seed)* | **FourRoomDistractors** | Kaggle `T4 x2` | Download `Uniform-256` (`43,44`); train `socaJEPA-96` (`43,44`) | **2** |
+| **Stage 2** *(Main 3-Seed)* | **FourRoomDistractors** | Colab `L4` | Download `Uniform-256` (`43,44`); train `socaJEPA-96` (`43,44`) | **2** |
 | **Stage 2** *(Main 3-Seed)* | **Push-T** | Colab `L4` | Download `Uniform-256` (`42,43,44`); train `socaJEPA-96` (`43,44`) | **2** |
 | **Stage 2** *(Main 3-Seed)* | **OGBench Cube** | Colab `L4` | Download `Uniform-256` (`42,43,44`); train `socaJEPA-96` (`42,43,44`) | **3** |
 | **Stage 2** *(Main 3-Seed)* | **Visual AntMaze** | Colab `L4` | Download `Uniform-256` (`42,43,44`); train `socaJEPA-96` (`42,43,44`) | **3** |
-| **Stage 2** *(Zero-Shot OOD)* | **FourRoom** | Kaggle `T4 x2` | Eval only on frozen checkpoints: `blue d=0..5` + `multicolor d=1,3,5` | **0** |
-| **Grand Total** | **Kaggle `T4 x2`: 7 · Colab `L4`: 12** | | **19 trained + 12 downloaded `H-JEPA 2` = 31 evaluated models** | **19** |
+| **Stage 2** *(Zero-Shot OOD)* | **FourRoom** | Colab `L4` / Kaggle | Eval only on frozen checkpoints: `blue d=0..5` + `multicolor d>=2` | **0** |
+| **Grand Total** | **Colab `L4`: 19 full · Kaggle `T4 x2`: mini smoke & T4 profile** | | **19 trained + 12 downloaded `H-JEPA 2` = 31 evaluated models** | **19** |
 
 ### Deferred Future Work (Out of Current Compute Budget)
 

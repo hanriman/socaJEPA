@@ -42,6 +42,7 @@ dump_object: true
 save_every_n_epochs: 1
 resume_every_n_steps: 2000  # full-state resume checkpoint (0 = off), see utils.ResumeCheckpoint
 resume_mirror_dir: null  # optional secondary directory to mirror resume & epoch checkpoints
+resume_mode: fresh  # explicit only: "fresh" (fail if ckpts exist) | "resume" (fail if last.ckpt missing/mismatched)
 trainer:
   max_epochs: 5
   devices: auto

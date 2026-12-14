@@ -1034,6 +1034,77 @@ def test_plot_ood_distractor_curve_renders_3panel_with_xray_json(tmp_path):
     assert out_png is not None and out_png.stat().st_size > 1000
 
 
+def test_resume_guardrail_strict_fresh_and_resume_validation(tmp_path):
+    """Fail-loud resume guardrail must reject 'auto', prevent clobbering, and validate resume state."""
+    from utils import validate_run_resume_state, write_resume_metadata
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(config_name="fourroom_hjepa_l2_soca96", overrides=["seed=42", "loader.batch_size=128", "trainer.precision=bf16-mixed"])
+
+    drive_ckpts = tmp_path / "drive_ckpts"
+    drive_ckpts.mkdir()
+    local_ckpts = tmp_path / "local_ckpts"
+
+    # 1. Non-symlink ckpts directory fails loud when symlink target required.
+    local_ckpts.mkdir()
+    with pytest.raises(RuntimeError, match="symlink"):
+        validate_run_resume_state(
+            local_ckpts / "run", cfg, resume_mode="fresh", ckpt_root=local_ckpts, require_ckpt_root_target=drive_ckpts
+        )
+    local_ckpts.rmdir()
+    local_ckpts.symlink_to(drive_ckpts)
+
+    # 2. 'auto' or invalid mode must fail loud.
+    run_dir = local_ckpts / "fourroom" / "fourroom_hjepa_l2_soca96" / "seed42"
+    with pytest.raises(ValueError, match="no 'auto' mode"):
+        validate_run_resume_state(run_dir, cfg, resume_mode="auto", ckpt_root=local_ckpts, require_ckpt_root_target=drive_ckpts)
+
+    # 3. 'fresh' passes on clean dir and ignores hydra/ subdir.
+    (run_dir / "hydra").mkdir(parents=True)
+    res_fresh = validate_run_resume_state(
+        run_dir, cfg, resume_mode="fresh", ckpt_root=local_ckpts, require_ckpt_root_target=drive_ckpts
+    )
+    assert res_fresh["mode"] == "fresh"
+
+    # 4. 'resume' fails loud when last.ckpt is missing.
+    with pytest.raises(FileNotFoundError, match="last.ckpt"):
+        validate_run_resume_state(run_dir, cfg, resume_mode="resume")
+
+    # 5. 'fresh' fails loud once prior run artifacts exist.
+    write_resume_metadata(run_dir, cfg)
+    torch.save({"stats": {}}, run_dir / "normalizer.pt")
+    resume_file = run_dir / "lightning_resume" / "last.ckpt"
+    resume_file.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"state_dict": {"w": torch.tensor(1.0)}, "optimizer_states": [{}], "epoch": 2, "global_step": 4000}, resume_file)
+    with pytest.raises(FileExistsError, match="refused to overwrite"):
+        validate_run_resume_state(run_dir, cfg, resume_mode="fresh")
+
+    # 6. 'resume' passes with valid matching artifacts.
+    res_ok = validate_run_resume_state(
+        run_dir, cfg, resume_mode="resume", ckpt_root=local_ckpts, require_ckpt_root_target=drive_ckpts
+    )
+    assert res_ok["mode"] == "resume" and res_ok["epoch"] == 2 and res_ok["global_step"] == 4000
+
+    # 7. 'resume' fails loud on fingerprint mismatch (seed/precision/batch_size).
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg_bad_seed = compose(config_name="fourroom_hjepa_l2_soca96", overrides=["seed=43", "loader.batch_size=128", "trainer.precision=bf16-mixed"])
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        validate_run_resume_state(run_dir, cfg_bad_seed, resume_mode="resume")
+
+    # 8. 'resume' fails loud on already completed run (epoch >= max_epochs or final object ckpt).
+    torch.save({"state_dict": {"w": torch.tensor(1.0)}, "optimizer_states": [{}], "epoch": 7, "global_step": 14000}, resume_file)
+    with pytest.raises(RuntimeError, match="already completed"):
+        validate_run_resume_state(run_dir, cfg, resume_mode="resume")
+
+    # 9. 'resume' fails loud on corrupt checkpoint file.
+    resume_file.write_bytes(b"corrupt-bytes")
+    with pytest.raises(RuntimeError, match="Corrupt or unreadable"):
+        validate_run_resume_state(run_dir, cfg, resume_mode="resume")
+
+
+
 
 
 

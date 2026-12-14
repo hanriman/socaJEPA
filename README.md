@@ -50,21 +50,20 @@ pytest h_jepa/tests/test_socajepa.py -v
 
 ## Notebooks
 
-- **Kaggle `T4 x2` (FourRoom `L2`, 7 runs — auto-zips outputs at session end):**
-  - `notebooks/kaggle/fourroom_stage0_gate.ipynb`
-  - `notebooks/kaggle/fourroom_soca_train.ipynb`
-  - `notebooks/kaggle/fourroom_soca_ood_eval.ipynb`
+- **Colab (`{fourroom,pusht,cube,antmaze}/<env>_{train,eval}.ipynb` — uniform `bf16-mixed` `bs = 128` on `L4` for training; `T4`/`L4` with `VAL_ONLY=1` for eval, local SSD + Google Drive persistence):**
+  - `notebooks/colab/fourroom/` — `fourroom_train.ipynb`, `fourroom_eval.ipynb` *(50-task planning, X-ray, split overlays, & RQ4 OOD `d=0..5`)*
+  - `notebooks/colab/pusht/` — `pusht_train.ipynb`, `pusht_eval.ipynb`
+  - `notebooks/colab/cube/` — `cube_train.ipynb`, `cube_eval.ipynb`
+  - `notebooks/colab/antmaze/` — `antmaze_train.ipynb`, `antmaze_eval.ipynb`
+- **Kaggle `T4 x2` (Mini end-to-end smoke tests only):**
+  - `notebooks/kaggle/test/fourroom_mini_smoke_test.ipynb` *(fast 100k/250k-transition FourRoom mini smoke test)*
   - `notebooks/kaggle/test/pusht_10k_smoke_test.ipynb` *(fast Push-T 10k pilot via `Hanifanrn/pusht-10k`)*
-  - `notebooks/kaggle/test/fourroom_mini_smoke_test.ipynb` *(fast 100k-transition FourRoom mini smoke test)*
-- **Colab `L4` (Push-T, Cube, AntMaze `L2`, 12 runs):**
-  - `notebooks/colab/pusht_soca_l2.ipynb`
-  - `notebooks/colab/cube_soca_l2.ipynb`
-  - `notebooks/colab/antmaze_soca_l2.ipynb`
 
 ### Notebook Runtime Notes
 
 - All global settings live in **Cell 1 (`User Configuration`)**; every cell prints start/end/elapsed times.
 - Each notebook builds an isolated **Python 3.11 `uv` venv** (Kaggle/Colab default to 3.12/3.13).
 - All subprocesses run through a streaming **`run_cmd()`** helper — never plain `subprocess.run`, which can deadlock on Jupyter's 64 KB stdout pipe.
+- Colab notebooks stream HDF5 datasets from local SSD (`/content/hjepa_data`) with `ckpts` symlinked to Google Drive (`MyDrive/Document/research/socaJEPA/ckpts`) for persistent checkpoints & explicit resume (`RESUME_MODE = "fresh"` vs. `"resume"`, no `"auto"`, verified by `h_jepa/scripts/check_resume_guardrail.py` before dataset download). Each `<env>_eval.ipynb` supports `EVAL_MODELS × SEEDS` sweeps on `T4` or `L4` using `VAL_ONLY=1` (skipping multi-GB training files).
 - Kaggle defaults: `NUM_WORKERS = 2` per GPU (4 vCPUs on `T4 x2`); DataLoaders use the `spawn` start method.
-- Inline visuals (efficiency bars, training dashboard, X-ray chart, split overlays) are rendered by `h_jepa/scripts/plot_notebook_summary.py` and saved to the outputs folder / zip.
+- Inline visuals (efficiency bars, training dashboard, X-ray chart, split overlays, 3-panel RQ4 OOD curve) are rendered by `h_jepa/scripts/plot_notebook_summary.py` and saved to the outputs folder / zip.

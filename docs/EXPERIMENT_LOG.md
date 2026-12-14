@@ -4,6 +4,25 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-13 — Stage-0 Gate-1 T4 Profile & Official `Uniform-256` Baseline Calibration (`20261213_192259`)
+
+### Empirical Results (`outputs/kaggle/stage0/socaJEPA_fourroom_stage0_fourroom_hjepa_l2_soca96_s42_20261213_192259`)
+Ran [fourroom_stage0_gate.ipynb](../notebooks/kaggle/fourroom_stage0_gate.ipynb) with `SKIP_TRAINING=True` on Kaggle `T4 x2`:
+
+1. **Gate 1 — Matched-Batch T4 `fp16` (`bs=64`) Profile (`stage0_t4_profile.json`):**
+   - `Uniform-256` (`fourroom_hjepa_l2`): `16.48M` params · `3.395 GFLOPs` · `602.97 ms/step` · `9.590 GB` alloc (`9.799 GB` reserved)
+   - `socaJEPA-96` (`fourroom_hjepa_l2_soca96`): `16.83M` params · **`1.231 GFLOPs` (`2.76×` lower)** · **`398.11 ms/step` (`1.51×` faster)** · **`4.659 GB` alloc (`-51.4%` VRAM)**
+   - `QuadTree-A (88)` (`fourroom_hjepa_l2_qta88`): `16.83M` params · `1.132 GFLOPs` · `376.71 ms/step` · `4.543 GB` alloc
+   - `Uniform-64` (`fourroom_hjepa_l2_uniform64`): `16.44M` params · `0.745 GFLOPs` · `263.24 ms/step` · `3.430 GB` alloc
+2. **Official `Uniform-256` (Seed `42`) X-Ray (`stage0_uniform256_s42_xray.json`, 3,240 val frames):**
+   - **SADL Health:** `erank(H) = 42.67`, `erank(Z) = 83.63`, `f_H = 0.1538`, `cos_H = 0.8460`, `cos_Z = 0.0058`, `status = "O"`.
+   - **GroupKFold-5 Ridge $R^2$:** `xy = 0.9955 (pre) / 0.9887 (post)`, `distractor0_xy = distractor_mean_xy = 0.7167 (pre) / 0.1223 (post)`.
+3. **Official `Uniform-256` (Seed `42`) 5-Task Planning Calibration (`eval_l2_baseline/metrics.yaml`):**
+   - **`100.0%` (`5/5`)** planning SR, `163.0` mean steps-to-success, `424.7s` total eval time.
+4. **Next:** Run `fourroom_stage0_gate.ipynb` with `SKIP_TRAINING=False`, `RUN_BASELINE_XRAY=False`, `RUN_BASELINE_PLANNING_EVAL=False` for full 7-epoch `fourroom_hjepa_l2_soca96` (seed `42`) training + 50-task eval.
+
+---
+
 ## 2026-12-13 — Second Full-Repo Audit: `GradScaler` Double-Unscale Fix, `Uniform-256` Gate #3 Calibration & H2 Confidence Gating
 
 ### Critical Training / Validity Bugs Found & Fixed
@@ -285,7 +304,7 @@ Decoupling `(scout, gaze_head, coarse_idm)` into `"level1_soca_gaze"` (`lr=1e-3`
 
 ## Stage-0 Go/No-Go Gate Checklist (FourRoom `L2`, Kaggle `T4 x2`, Seed `42`)
 
-- [x] **Gate 1 — Efficiency Win:** `socaJEPA-96` lower peak VRAM & faster ms/step than `Uniform-256` at matched batch size on `T4` *(T4 `bs=64 fp16`: `4.66` vs `9.59 GB` = `-51.4%` VRAM, `400.5` vs `609.3 ms/step` = `1.52×` faster, `1.231` vs `3.395` GFLOPs = `2.76×` lower)*.
+- [x] **Gate 1 — Efficiency Win:** `socaJEPA-96` lower peak VRAM & faster ms/step than `Uniform-256` at matched batch size on `T4` *(T4 `bs=64 fp16`, `20261213_192259`: `4.66` vs `9.59 GB` = `-51.4%` VRAM, `398.1` vs `603.0 ms/step` = `1.51×` faster, `1.231` vs `3.395` GFLOPs = `2.76×` lower)*.
 - [x] **Gate 2 — Dual Gradient Flow:** Both H1/H2 (`IDM -> KL`) and H3 (`STE`, checked with `lambda_gaze=0`) non-zero & finite *(T4 mini run verified: H1/H2 `||g gaze||` / `||g scout||` active with `gaze_kl` dropping `3.2 -> 1.3`, H3 STE `||grad|| = 7.80e-6 > 0`)*.
 - [ ] **Gate 3 — Healthy Latents:** Read-only SADL `status not in {"D", "C"}` with `cos_Z < 0.05` and `erank(H)`/`erank(Z)` tracking the official `Uniform-256` anchor (`erank(H)=42.67`, `erank(Z)=83.63`, `f_H=0.1538`, `status="O"`; no `f_H >= 0.5` requirement) *(pending full Stage-0 run; mini run gave `status=O, f_H=0.005, erank(Z)=28.6`)*.
 - [x] **Gate 4 — Emergent Lock-On:** Agent cell recall `> 62.5%` on live `o_t` and single-frame `o_goal` *(latest mini run `20261213_100813`: **`99.96%` live exact / `100.0%` goal exact**, `6.89%` distractor split rate)*.

@@ -15,7 +15,7 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
 from hjepa_utils import (
-    clip_and_unscale_optimizer_gradients,
+    GradClipMixin,
     create_world_model,
     hjepa_forward,
     split_level1_soca_gaze_params,
@@ -48,35 +48,8 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
-class GradClipModule(spt.Module):
-    def clip_gradients(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
-        has_soca_gaze = any(g.get("name") == "level1_soca_gaze" for g in optimizer.param_groups)
-        per_level = bool(self._train_cfg.get("grad_clip_per_level", False))
-        if not per_level and not has_soca_gaze:
-            return super().clip_gradients(optimizer, gradient_clip_val, gradient_clip_algorithm)
-        if gradient_clip_val is None or float(gradient_clip_val) <= 0:
-            return
-        trainer = getattr(self, "_trainer", None)
-        if trainer is None:
-            try:
-                trainer = getattr(self, "trainer", None)
-            except RuntimeError:
-                trainer = None
-        scaler = getattr(trainer, "scaler", None)
-        if scaler is None:
-            scaler = getattr(getattr(trainer, "precision_plugin", None), "scaler", None)
-        if scaler is None:
-            scaler = getattr(
-                getattr(getattr(trainer, "strategy", None), "precision_plugin", None),
-                "scaler",
-                None,
-            )
-        clip_and_unscale_optimizer_gradients(
-            optimizer,
-            clip_val=gradient_clip_val,
-            scaler=scaler,
-            per_level=per_level,
-        )
+class GradClipModule(GradClipMixin, spt.Module):
+    pass
 
 
 class ResumableManager(spt.Manager):

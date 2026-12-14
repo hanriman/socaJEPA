@@ -870,6 +870,73 @@ def test_clip_and_unscale_optimizer_gradients_no_double_unscale_with_lightning_w
     assert abs(float(p_wm.grad.item()) - 1.0) < 1e-5
 
 
+def test_grad_clip_mixin_defers_to_on_before_optimizer_step_with_amp_scaler():
+    """GradClipMixin must let MixedPrecision.optimizer_step unscale once, then clip unscaled grads."""
+    from types import SimpleNamespace
+    import lightning as pl
+    from lightning.pytorch.core.optimizer import LightningOptimizer
+    from hjepa_utils import GradClipMixin
+
+    class DummyModule(GradClipMixin, pl.LightningModule):
+        def __init__(self, p_wm, p_gaze):
+            super().__init__()
+            self.p_wm = p_wm
+            self.p_gaze = p_gaze
+            self._train_cfg = {"grad_clip_per_level": False}
+
+    p_wm = torch.nn.Parameter(torch.tensor([1.0, 0.0]))
+    p_gaze = torch.nn.Parameter(torch.tensor([1.0, 0.0]))
+    mod = DummyModule(p_wm, p_gaze)
+
+    raw_opt = torch.optim.SGD(
+        [
+            {"params": [p_wm], "name": "level1"},
+            {"params": [p_gaze], "name": "level1_soca_gaze"},
+        ],
+        lr=0.1,
+    )
+    lo = LightningOptimizer.__new__(LightningOptimizer)
+    lo._optimizer = raw_opt
+    lo._strategy = None
+    lo._on_after_step = lambda: None
+    lo._on_before_step = lambda: None
+
+    scaler = torch.amp.GradScaler("cpu", init_scale=65536.0, enabled=True)
+    mod._trainer = SimpleNamespace(
+        gradient_clip_val=1.0,
+        precision_plugin=SimpleNamespace(scaler=scaler),
+        strategy=None,
+    )
+
+    # Exact spt manual_optimization + Lightning MixedPrecision.optimizer_step sequence:
+    # 1. scaled backward (true unscaled grads: p_wm = [100, 0], p_gaze = [0.5, 0])
+    scaler.scale((100.0 * p_wm[0] + 0.5 * p_gaze[0])).backward()
+    # 2. spt calls clip_gradients(LightningOptimizer) BEFORE opt.step() -> must defer, not unscale!
+    mod.clip_gradients(lo, gradient_clip_val=1.0, gradient_clip_algorithm="norm")
+    assert abs(float(p_gaze.grad[0].item()) - 0.5 * 65536.0) < 1e-1
+
+    # 3. Lightning MixedPrecision.optimizer_step calls scaler.unscale_(raw_opt), then on_before_optimizer_step.
+    scaler.unscale_(raw_opt)  # Must NOT raise "already been called"
+    mod.on_before_optimizer_step(raw_opt)
+    # p_wm clipped from 100.0 -> 1.0, while p_gaze remains untouched at true unscaled 0.5!
+    assert abs(float(p_wm.grad[0].item()) - 1.0) < 1e-5
+    assert abs(float(p_gaze.grad[0].item()) - 0.5) < 1e-5
+
+    # 4. scaler.step(raw_opt) + scaler.update() completes cleanly.
+    scaler.step(raw_opt)
+    scaler.update()
+    assert abs(float(p_wm.data[0].item()) - 0.9) < 1e-5
+    assert abs(float(p_gaze.data[0].item()) - 0.95) < 1e-5
+
+    # 5. Without an active GradScaler (bf16-mixed / 32-true), clip_gradients clips immediately.
+    raw_opt.zero_grad()
+    mod._trainer.precision_plugin.scaler = None
+    (50.0 * p_wm[0] + 0.25 * p_gaze[0]).backward()
+    mod.clip_gradients(lo, gradient_clip_val=1.0, gradient_clip_algorithm="norm")
+    assert abs(float(p_wm.grad[0].item()) - 1.0) < 1e-5
+    assert abs(float(p_gaze.grad[0].item()) - 0.25) < 1e-5
+
+
 def test_coarse_idm_confidence_weighting_downweights_high_error_steps():
     """Boltzmann IDM confidence must downweight high-MSE transitions in H2 gaze_kl_loss."""
     torch.manual_seed(7)

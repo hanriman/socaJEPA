@@ -539,3 +539,80 @@ def clip_and_unscale_optimizer_gradients(
         ]
         if gaze_params:
             torch.nn.utils.clip_grad_norm_(gaze_params, max_norm)
+
+
+class GradClipMixin:
+    """Mixin coordinating manual-optimization grad clipping with Lightning MixedPrecision.
+
+    Under FP16 GradScaler (``16-mixed``), ``LightningModule.clip_gradients`` runs inside
+    ``spt.Module.training_step`` *before* ``opt.step()``, while Lightning's
+    ``MixedPrecision.optimizer_step`` unconditionally calls ``scaler.unscale_(raw_optimizer)``
+    *inside* ``opt.step()`` prior to ``on_before_optimizer_step``. Unscaling inside
+    ``clip_gradients`` triggers ``RuntimeError: unscale_() has already been called``;
+    not unscaling clips FP16-scaled gradients (``65536 * g``) by ``1/scale``.
+    Deferring clipping to ``on_before_optimizer_step`` when an active GradScaler is
+    present ensures ``scaler.unscale_`` runs exactly once before unscaled clipping.
+    """
+
+    def _resolve_trainer_and_scaler(self):
+        trainer = getattr(self, "_trainer", None)
+        if trainer is None:
+            try:
+                trainer = getattr(self, "trainer", None)
+            except RuntimeError:
+                trainer = None
+        if trainer is None:
+            return None, None
+        for obj in (
+            trainer,
+            getattr(trainer, "precision_plugin", None),
+            getattr(getattr(trainer, "strategy", None), "precision_plugin", None),
+        ):
+            scaler = getattr(obj, "scaler", None)
+            if scaler is not None:
+                return trainer, scaler
+        return trainer, None
+
+    def _apply_group_or_super_clip(self, optimizer, clip_val, clip_algo) -> None:
+        has_soca_gaze = any(g.get("name") == "level1_soca_gaze" for g in optimizer.param_groups)
+        per_level = bool(getattr(self, "_train_cfg", {}).get("grad_clip_per_level", False))
+        algo = None if clip_algo is None else str(clip_algo).lower()
+        if not per_level and not has_soca_gaze and algo in (None, "norm"):
+            clip_and_unscale_optimizer_gradients(
+                optimizer, clip_val=clip_val, scaler=None, per_level=False
+            )
+            return
+        if not per_level and not has_soca_gaze:
+            super().clip_gradients(optimizer, clip_val, clip_algo)
+            return
+        clip_and_unscale_optimizer_gradients(
+            optimizer, clip_val=clip_val, scaler=None, per_level=per_level
+        )
+
+    def clip_gradients(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
+        trainer, scaler = self._resolve_trainer_and_scaler()
+        clip_val = getattr(trainer, "gradient_clip_val", None) if gradient_clip_val is None else gradient_clip_val
+        raw_opt = getattr(optimizer, "optimizer", getattr(optimizer, "_optimizer", optimizer))
+        pending = getattr(self, "_pending_grad_clips", None)
+        if pending is None:
+            pending = {}
+            self._pending_grad_clips = pending
+        pending.pop(id(raw_opt), None)
+        if clip_val is None or float(clip_val) <= 0:
+            return
+        if scaler is not None and (not hasattr(scaler, "is_enabled") or scaler.is_enabled()):
+            pending[id(raw_opt)] = (float(clip_val), gradient_clip_algorithm)
+            return
+        self._apply_group_or_super_clip(optimizer, float(clip_val), gradient_clip_algorithm)
+
+    def on_before_optimizer_step(self, optimizer) -> None:
+        super().on_before_optimizer_step(optimizer)
+        pending = getattr(self, "_pending_grad_clips", None)
+        if not pending:
+            return
+        raw_opt = getattr(optimizer, "optimizer", getattr(optimizer, "_optimizer", optimizer))
+        spec = pending.pop(id(raw_opt), None)
+        if spec is None:
+            return
+        clip_val, clip_algo = spec
+        self._apply_group_or_super_clip(optimizer, clip_val, clip_algo)

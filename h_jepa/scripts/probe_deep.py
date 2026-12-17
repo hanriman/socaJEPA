@@ -41,14 +41,24 @@ for p in (str(REPO_ROOT), str(HJEPA_DIR), str(SCRIPTS_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from models.socajepa.rope import apply_2d_rope  # noqa: E402
 from probe_latents import (  # noqa: E402
+    _cell_recall,
     _encode_pixel_batch,
     _find_soca_vit,
     _normalize_pixels,
     _ridge_groupkfold_r2,
+    _xy_to_coarse_cell,
 )
 
 PUSHT_ARENA_SIZE = 512.0
+POST_POOLED_SOURCES = (
+    "token_mean_all",
+    "token_mean_coarse",
+    "block_coarse_mean",
+    "block_fine_mean",
+)
+L2_POOLED_SOURCES = ("token_mean_all", "block_coarse_mean")
 DEFAULT_ALPHAS = [0.01, 0.1, 1.0, 10.0, 100.0, 1000.0]
 DEFAULT_NONLINEAR_FEATURES = [
     "cls_pre",
@@ -302,6 +312,340 @@ def _normalize_xy_to_geom(xy: np.ndarray, env: str) -> np.ndarray:
     return np.clip(out, -1.0, 1.0).astype(np.float32)
 
 
+def _find_level1_projector(l1) -> nn.Module | None:
+    """Return the frozen Level-1 pixel projector (or FusionEncoder pixel projector)."""
+    enc = getattr(l1, "encoder", None)
+    if enc is None:
+        return None
+    if hasattr(enc, "pixel_encoder"):
+        pix = enc.pixel_encoder
+        proj = getattr(pix, "projector", None)
+        if proj is not None:
+            return proj
+        return getattr(pix, "encoder", None)
+    return getattr(enc, "projector", None)
+
+
+@torch.no_grad()
+def _l2_encode_tensor(l2, z1: torch.Tensor) -> torch.Tensor:
+    l2_out = l2.encode({"embed_1": z1.unsqueeze(1)}, key="embed_1")
+    return l2_out["embed_0"].squeeze(1).float()
+
+
+def _find_attention_layers(base, kind: str):
+    """Return the encoder block list (SocaViT blocks or HF ViT layers) for attention hooks."""
+    if kind == "socavit":
+        blocks = list(getattr(base, "blocks", []))
+        return blocks
+    # HF ViT: transformers 5.x uses ViTModel.layers; older versions use encoder.layer.
+    layers = getattr(base, "layers", None)
+    if layers is None:
+        encoder = getattr(base, "encoder", None)
+        layers = getattr(encoder, "layer", None) if encoder is not None else None
+    if layers is None:
+        raise RuntimeError(f"Could not locate ViT layers on {type(base).__name__}")
+    return list(layers)
+
+
+@torch.no_grad()
+def _capture_cls_attention(
+    wm,
+    dataset: dict,
+    *,
+    env: str,
+    batch_size: int,
+    device: torch.device,
+    radius: float = 0.25,
+) -> dict:
+    """Mean final-4-layer [CLS] attention mass breakdown over self/agent/block/background."""
+    l1 = wm.get_level(1)
+    base, kind = _find_base_encoder(wm)
+    layers = _find_attention_layers(base, kind)
+    last_layers = list(layers[-min(4, len(layers)):])
+    layer_indices = list(range(len(layers) - len(last_layers), len(layers)))
+
+    pixels = dataset["pixels"]
+    targets = dataset.get("targets", {})
+    agent_xy = targets.get("agent_xy")
+    block_xy = targets.get("block_xy")
+    n_total = int(pixels.shape[0])
+
+    captured: dict[str, torch.Tensor] = {}
+    current: dict[str, torch.Tensor | None] = {
+        "agent_geom": None,
+        "block_geom": None,
+    }
+
+    def _tok_hook(module, inputs, output):
+        if hasattr(output, "geom") and output.geom is not None:
+            captured["geom"] = output.geom.detach()
+
+    metric_keys = [
+        "cls_self",
+        "agent",
+        "block",
+        "background",
+        "overlap",
+        "spatial_total",
+    ]
+    if kind == "socavit":
+        metric_keys.extend(["coarse", "fine"])
+    accum: dict[int, dict[str, float]] = {
+        idx: {k: 0.0 for k in metric_keys} for idx in layer_indices
+    }
+    counts: dict[int, int] = {idx: 0 for idx in layer_indices}
+
+    def _accumulate(layer_idx: int, weights: torch.Tensor) -> None:
+        # weights: (B, 1 + N_spatial), post-softmax attention from [CLS] query averaged over heads.
+        B = weights.shape[0]
+        if kind == "socavit":
+            geom = captured.get("geom")
+            if geom is None:
+                raise RuntimeError("SocaViT tokenizer hook did not capture geometry")
+            geom = geom.to(device=device)
+            geom_xy = geom[..., :2].float()
+            coarse_mask = geom[..., 2] > 0.5
+            fine_mask = ~coarse_mask
+        else:
+            n_spatial = weights.shape[1] - 1
+            grid_geom = _uniform_grid_geom(n_spatial).to(device=device)
+            geom_xy = grid_geom[None, :, :2].expand(B, -1, -1)
+            coarse_mask = torch.zeros((B, n_spatial), dtype=torch.bool, device=device)
+            fine_mask = torch.ones((B, n_spatial), dtype=torch.bool, device=device)
+
+        agent_geom = current["agent_geom"]
+        block_geom = current["block_geom"]
+        if agent_geom is not None:
+            dist_agent = torch.linalg.vector_norm(geom_xy - agent_geom[:, None, :], dim=-1)
+            agent_mask = torch.isfinite(dist_agent) & (dist_agent <= float(radius))
+        else:
+            agent_mask = torch.zeros_like(coarse_mask)
+        if block_geom is not None:
+            dist_block = torch.linalg.vector_norm(geom_xy - block_geom[:, None, :], dim=-1)
+            block_mask = torch.isfinite(dist_block) & (dist_block <= float(radius))
+        else:
+            block_mask = torch.zeros_like(coarse_mask)
+        background_mask = ~(agent_mask | block_mask)
+        overlap_mask = agent_mask & block_mask
+
+        self_mass = weights[:, 0]
+        spatial = weights[:, 1:]
+        vals = {
+            "cls_self": self_mass.sum().item(),
+            "agent": (spatial * agent_mask).sum().item(),
+            "block": (spatial * block_mask).sum().item(),
+            "background": (spatial * background_mask).sum().item(),
+            "overlap": (spatial * overlap_mask).sum().item(),
+            "spatial_total": spatial.sum().item(),
+        }
+        if kind == "socavit":
+            vals["coarse"] = (spatial * coarse_mask).sum().item()
+            vals["fine"] = (spatial * fine_mask).sum().item()
+        for k, v in vals.items():
+            accum[layer_idx][k] += float(v)
+        counts[layer_idx] += int(B)
+
+    def _soca_hook(layer_idx: int):
+        def hook(module, args):
+            x_in, rope = args[0], args[1]
+            with torch.no_grad():
+                h = module.norm1(x_in)
+                attn = module.attn
+                B, N, _ = h.shape
+                qkv = attn.qkv(h).reshape(B, N, 3, attn.heads, attn.head_dim).permute(2, 0, 3, 1, 4)
+                q, k, _ = qkv.unbind(0)
+                q = apply_2d_rope(q, rope)
+                k = apply_2d_rope(k, rope)
+                q_cls = q[:, :, :1, :]
+                logits = torch.matmul(q_cls, k.transpose(-2, -1)) * (attn.head_dim ** -0.5)
+                weights = torch.softmax(logits.float(), dim=-1)[:, :, 0, :].mean(dim=1)
+                _accumulate(layer_idx, weights)
+        return hook
+
+    def _hf_hook(layer_idx: int):
+        def hook(module, args):
+            with torch.no_grad():
+                h = args[0]
+                B, N, _ = h.shape
+                q = module.q_proj(h).view(B, N, module.num_attention_heads, module.head_dim).transpose(1, 2)
+                k = module.k_proj(h).view(B, N, module.num_attention_heads, module.head_dim).transpose(1, 2)
+                q_cls = q[:, :, :1, :]
+                scaling = float(getattr(module, "scaling", module.head_dim ** -0.5))
+                logits = torch.matmul(q_cls, k.transpose(-2, -1)) * scaling
+                weights = torch.softmax(logits.float(), dim=-1)[:, :, 0, :].mean(dim=1)
+                _accumulate(layer_idx, weights)
+        return hook
+
+    handles = []
+    if kind == "socavit":
+        handles.append(base.tokenizer.register_forward_hook(_tok_hook))
+        for idx, block in zip(layer_indices, last_layers):
+            handles.append(block.register_forward_pre_hook(_soca_hook(idx)))
+    else:
+        for idx, layer in zip(layer_indices, last_layers):
+            attn = getattr(layer, "attention", None)
+            if attn is None:
+                attn = getattr(layer, "attn", layer)
+            handles.append(attn.register_forward_pre_hook(_hf_hook(idx)))
+
+    try:
+        for start in range(0, n_total, batch_size):
+            end = min(start + batch_size, n_total)
+            captured.clear()
+            if agent_xy is not None:
+                current["agent_geom"] = torch.from_numpy(
+                    _normalize_xy_to_geom(np.asarray(agent_xy[start:end]), env)
+                ).to(device=device)
+            else:
+                current["agent_geom"] = None
+            if block_xy is not None:
+                current["block_geom"] = torch.from_numpy(
+                    _normalize_xy_to_geom(np.asarray(block_xy[start:end]), env)
+                ).to(device=device)
+            else:
+                current["block_geom"] = None
+            batch_np = pixels[start:end]
+            imgs = torch.from_numpy(np.ascontiguousarray(batch_np)).to(device)
+            if imgs.ndim != 4:
+                raise ValueError(f"Expected 4D pixel batch, got {tuple(imgs.shape)}")
+            if imgs.shape[-1] in (1, 3, 4) and imgs.shape[1] not in (1, 3, 4):
+                imgs = imgs.permute(0, 3, 1, 2).contiguous()
+            imgs = _normalize_pixels(imgs)
+            _encode_pixel_batch(l1, imgs, None)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    per_layer = []
+    for idx in layer_indices:
+        n = max(counts[idx], 1)
+        entry = {"layer": int(idx)}
+        for k in metric_keys:
+            entry[k] = _round(accum[idx][k] / n, 6)
+        per_layer.append(entry)
+    mean_final4 = {
+        k: _round(float(np.mean([e[k] for e in per_layer])), 6) if per_layer else None
+        for k in metric_keys
+    }
+    return {
+        "num_frames": n_total,
+        "radius": float(radius),
+        "layers": [int(i) for i in layer_indices],
+        "mean_final4": mean_final4,
+        "per_layer": per_layer,
+        "definitions": {
+            "cls_self": "attention mass on [CLS] itself (index 0)",
+            "agent": "attention mass on spatial tokens with r<=radius of normalized agent_xy",
+            "block": "attention mass on spatial tokens with r<=radius of normalized block_xy",
+            "background": "attention mass on spatial tokens outside agent and block regions",
+            "overlap": "attention mass on tokens inside both agent and block regions",
+            "spatial_total": "1 - cls_self",
+            "coarse": "attention mass on coarse tokens (SocaViT only)",
+            "fine": "attention mass on fine tokens (SocaViT only)",
+        },
+    }
+
+
+@torch.no_grad()
+def _capture_split_recall(
+    wm,
+    dataset: dict,
+    *,
+    env: str,
+    batch_size: int,
+    device: torch.device,
+) -> dict | None:
+    """Compare eval-mode vs train-mode live agent/block split recall for SocaViT gaze tokenizer."""
+    soca = _find_soca_vit(wm)
+    if soca is None or getattr(soca.tokenizer, "gaze_head", None) is None:
+        return None
+    targets = dataset.get("targets", {})
+    agent_xy = targets.get("agent_xy")
+    block_xy = targets.get("block_xy")
+    if agent_xy is None or block_xy is None:
+        return None
+    l1 = wm.get_level(1)
+    tokens = soca.tokenizer
+    n_total = int(dataset["pixels"].shape[0])
+    agent_cells = _xy_to_coarse_cell(np.asarray(agent_xy), env)
+    block_cells = _xy_to_coarse_cell(np.asarray(block_xy), env)
+
+    orig_modes = [(m, m.training) for m in wm.modules()]
+
+    def _run_splits(train_mode: bool) -> np.ndarray:
+        # Only the tokenizer is toggled; the rest of the model stays in eval to avoid
+        # dropout or BatchNorm running-stat mutation.
+        for m, mode in orig_modes:
+            m.training = mode
+        tokens.train(train_mode)
+        parts: list[np.ndarray] = []
+        for start in range(0, n_total, batch_size):
+            end = min(start + batch_size, n_total)
+            batch_np = dataset["pixels"][start:end]
+            imgs = torch.from_numpy(np.ascontiguousarray(batch_np)).to(device)
+            if imgs.ndim != 4:
+                raise ValueError(f"Expected 4D pixel batch, got {tuple(imgs.shape)}")
+            if imgs.shape[-1] in (1, 3, 4) and imgs.shape[1] not in (1, 3, 4):
+                imgs = imgs.permute(0, 3, 1, 2).contiguous()
+            imgs = _normalize_pixels(imgs)
+            out = _encode_pixel_batch(l1, imgs, None)
+            sp = out.get("split_indices")
+            if sp is None:
+                raise RuntimeError("Tokenizer did not return split_indices for gaze model")
+            parts.append(sp.detach().cpu().numpy())
+        return np.concatenate(parts, axis=0)
+
+    def _recall_dict(splits: np.ndarray) -> dict:
+        return {
+            "agent_recall_exact": _round(_cell_recall(splits, agent_cells, radius=0), 6),
+            "agent_recall_r1": _round(_cell_recall(splits, agent_cells, radius=1), 6),
+            "block_recall_exact": _round(_cell_recall(splits, block_cells, radius=0), 6),
+            "block_recall_r1": _round(_cell_recall(splits, block_cells, radius=1), 6),
+        }
+
+    try:
+        eval_splits = _run_splits(False)
+
+        cpu_rng = torch.get_rng_state()
+        mps_rng = None
+        if device.type == "mps" and hasattr(torch.mps, "get_rng_state"):
+            mps_rng = torch.mps.get_rng_state()
+        torch.manual_seed(0)
+        try:
+            train_splits = _run_splits(True)
+        finally:
+            torch.set_rng_state(cpu_rng)
+            if mps_rng is not None and hasattr(torch.mps, "set_rng_state"):
+                torch.mps.set_rng_state(mps_rng)
+    finally:
+        for m, mode in orig_modes:
+            m.training = mode
+
+    m_exploit_train = max(0, int(tokens.num_splits) - int(tokens.num_rand_splits))
+    exploit_splits = train_splits[:, :m_exploit_train]
+    return {
+        "enabled": True,
+        "num_frames": n_total,
+        "grid": 8,
+        "tokenizer": {
+            "mode": str(getattr(tokens, "mode", "")),
+            "num_splits": int(tokens.num_splits),
+            "num_rand_splits": int(tokens.num_rand_splits),
+        },
+        "eval_mode": {
+            "m_exploit": int(tokens.num_splits),
+            "m_rand": 0,
+            **_recall_dict(eval_splits),
+        },
+        "train_mode": {
+            "m_exploit": int(tokens.num_splits) - int(tokens.num_rand_splits),
+            "m_rand": int(tokens.num_rand_splits),
+            "exploit_only_top6": _recall_dict(exploit_splits),
+            "full_top8": _recall_dict(train_splits),
+        },
+    }
+
+
 def _pool_region(
     spatial: torch.Tensor,
     dist: torch.Tensor,
@@ -374,6 +718,7 @@ def _capture_features(
     feature_dims: dict[str, int] = {}
     l2_error: str | None = None
     l2_enabled = l2 is not None
+    projector = _find_level1_projector(l1)
 
     def _record(name: str, tensor: torch.Tensor):
         arr = tensor.detach().to(device="cpu", dtype=torch.float32).numpy()
@@ -421,10 +766,12 @@ def _capture_features(
             _record("cls_pre", cls_pre)
             _record("cls_post", cls_post)
 
+            pooled_batch: dict[str, torch.Tensor] = {}
             token_mean_all = spatial.mean(dim=1)
             token_max_all = spatial.max(dim=1).values
             _record("token_mean_all", token_mean_all)
             _record("token_max_all", token_max_all)
+            pooled_batch["token_mean_all"] = token_mean_all
 
             coarse_avail = bool(coarse_mask.any())
             fine_avail = bool(fine_mask.any())
@@ -435,6 +782,7 @@ def _capture_features(
                 c_max = spatial.masked_fill(~coarse_mask.unsqueeze(-1), -1.0e9).max(dim=1).values
                 _record("token_mean_coarse", c_mean)
                 _record("token_max_coarse", c_max)
+                pooled_batch["token_mean_coarse"] = c_mean
             if fine_avail:
                 w = fine_mask.unsqueeze(-1).to(dtype=spatial.dtype)
                 f_mean = (spatial * w).sum(dim=1) / w.sum(dim=1).clamp(min=1.0)
@@ -451,11 +799,20 @@ def _capture_features(
                     if pooled is not None:
                         _record("block_coarse_mean", pooled[0])
                         _record("block_coarse_max", pooled[1])
+                        pooled_batch["block_coarse_mean"] = pooled[0]
                 if fine_avail:
                     pooled = _pool_region(spatial, dist, fine_mask, block_radius)
                     if pooled is not None:
                         _record("block_fine_mean", pooled[0])
                         _record("block_fine_max", pooled[1])
+                        pooled_batch["block_fine_mean"] = pooled[0]
+
+            if projector is not None:
+                for src_name in POST_POOLED_SOURCES:
+                    if src_name not in pooled_batch:
+                        continue
+                    post = projector(pooled_batch[src_name].float())
+                    _record(f"{src_name}_post", post.float())
 
             if l2_enabled and l2 is not None:
                 try:
@@ -477,6 +834,56 @@ def _capture_features(
         if tok_handle is not None:
             tok_handle.remove()
 
+    # Stat-aligned projector outputs: match each pooled pre-projector feature's per-channel
+    # (mean, std) over the val set to cls_pre's (mean, std) before passing through the frozen
+    # projector. This separates BatchNorm1d running-stat shift from projector weight compression.
+    if projector is not None and "cls_pre" in chunks:
+        cls_pre_all = np.concatenate(chunks["cls_pre"], axis=0).astype(np.float64)
+        cls_mu = cls_pre_all.mean(axis=0, keepdims=True)
+        cls_sd = np.maximum(cls_pre_all.std(axis=0, keepdims=True), 1e-6)
+        for src_name in POST_POOLED_SOURCES:
+            if src_name not in chunks:
+                continue
+            src_arr = np.concatenate(chunks[src_name], axis=0).astype(np.float64)
+            if src_arr.shape[1] != cls_pre_all.shape[1]:
+                continue
+            src_mu = src_arr.mean(axis=0, keepdims=True)
+            src_sd = np.maximum(src_arr.std(axis=0, keepdims=True), 1e-6)
+            aligned = ((src_arr - src_mu) / src_sd * cls_sd + cls_mu).astype(np.float32)
+            aligned_parts: list[np.ndarray] = []
+            for start in range(0, n_total, batch_size):
+                end = min(start + batch_size, n_total)
+                x_batch = torch.from_numpy(np.ascontiguousarray(aligned[start:end])).to(device=device)
+                z_batch = projector(x_batch.float())
+                aligned_parts.append(z_batch.detach().to(device="cpu", dtype=torch.float32).numpy())
+            aligned_all = np.concatenate(aligned_parts, axis=0)
+            chunks[f"{src_name}_post_aligned"] = [aligned_all]
+            feature_dims[f"{src_name}_post_aligned"] = int(aligned_all.shape[1])
+
+    # Level-2 probes from raw post-projector pooled features.
+    if l2_enabled and l2 is not None:
+        for src_name in L2_POOLED_SOURCES:
+            post_key = f"{src_name}_post"
+            if post_key not in chunks:
+                continue
+            try:
+                post_all = np.concatenate(chunks[post_key], axis=0)
+                l2_parts: list[np.ndarray] = []
+                for start in range(0, n_total, batch_size):
+                    end = min(start + batch_size, n_total)
+                    z_batch = torch.from_numpy(np.ascontiguousarray(post_all[start:end])).to(device=device)
+                    l2_z = _l2_encode_tensor(l2, z_batch.float())
+                    l2_parts.append(l2_z.detach().to(device="cpu", dtype=torch.float32).numpy())
+                l2_all = np.concatenate(l2_parts, axis=0)
+                l2_key = f"l2_from_{src_name}"
+                chunks[l2_key] = [l2_all]
+                feature_dims[l2_key] = int(l2_all.shape[1])
+            except Exception as exc:  # noqa: BLE001 - optional diagnostic feature
+                l2_error = f"{type(exc).__name__}: {exc}"
+                l2_enabled = False
+                print(f"[probe_deep] warning: Level-2 feature capture disabled: {l2_error}", file=sys.stderr)
+                break
+
     features = {name: np.concatenate(parts, axis=0) for name, parts in chunks.items()}
     meta = {
         "encoder_kind": kind,
@@ -484,6 +891,7 @@ def _capture_features(
         "feature_dims": feature_dims,
         "l2_error": l2_error,
         "num_spatial_tokens": int(hidden.shape[1] - 1),
+        "projector_found": projector is not None,
     }
     return features, meta
 
@@ -992,6 +1400,7 @@ def evaluate_deep_checkpoint(
     mlp_patience: int = 7,
     block_radius: float = 0.25,
     n_splits: int = 5,
+    cls_attn: bool = False,
     device: torch.device | None = None,
 ) -> dict:
     if device is None:
@@ -1018,6 +1427,25 @@ def evaluate_deep_checkpoint(
         device=device,
         skip_l2=skip_l2,
     )
+
+    cls_attention = None
+    split_recall = None
+    if cls_attn:
+        cls_attention = _capture_cls_attention(
+            wm,
+            dataset,
+            env=env,
+            batch_size=batch_size,
+            device=device,
+            radius=block_radius,
+        )
+        split_recall = _capture_split_recall(
+            wm,
+            dataset,
+            env=env,
+            batch_size=batch_size,
+            device=device,
+        )
 
     groups = dataset["groups"]
     targets = dataset["targets"]
@@ -1101,6 +1529,7 @@ def evaluate_deep_checkpoint(
             "mlp_patience": int(mlp_patience),
             "block_radius": float(block_radius),
             "n_splits": int(n_splits),
+            "cls_attn": bool(cls_attn),
             "device": str(device),
         },
         "feature_meta": meta,
@@ -1108,6 +1537,8 @@ def evaluate_deep_checkpoint(
         "legacy_probe_r2": legacy_probe_r2,
         "deep": deep,
         "nonlinear": nonlinear,
+        "cls_attention": cls_attention,
+        "split_recall": split_recall,
     }
     return result
 
@@ -1131,6 +1562,11 @@ def main():
     parser.add_argument("--mlp-patience", type=int, default=7)
     parser.add_argument("--block-radius", type=float, default=0.25)
     parser.add_argument("--n-splits", type=int, default=5)
+    parser.add_argument(
+        "--cls-attn",
+        action="store_true",
+        help="Include final-4-layer [CLS] attention mass breakdown and SocaViT split-recall diagnostics.",
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -1151,6 +1587,7 @@ def main():
         mlp_patience=args.mlp_patience,
         block_radius=args.block_radius,
         n_splits=args.n_splits,
+        cls_attn=args.cls_attn,
         device=torch.device(args.device),
     )
     text = json.dumps(res, indent=2, allow_nan=False)

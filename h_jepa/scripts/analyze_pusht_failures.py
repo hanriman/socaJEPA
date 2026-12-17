@@ -236,18 +236,7 @@ def _as_bool_list(values) -> list[bool]:
     return out
 
 
-def _load_metrics(metrics_root: Path, model: str, seed: int, n_tasks: int) -> tuple[list[bool] | None, Path | None]:
-    seed_dir = metrics_root / model / f"seed{seed}" / "eval_l2"
-    candidates = [
-        seed_dir / "metrics.yaml",
-        metrics_root / f"seed{seed}" / model / "eval_l2" / "metrics.yaml",
-        metrics_root / model / "eval_l2" / "metrics.yaml",
-    ]
-    if metrics_root.name == f"seed{seed}":
-        candidates.insert(0, metrics_root / model / "eval_l2" / "metrics.yaml")
-    path = next((p for p in candidates if p.is_file()), None)
-    if path is None:
-        return None, None
+def _load_metrics_from_path(path: Path, n_tasks: int) -> list[bool] | None:
     metrics = yaml.safe_load(path.read_text()) or {}
     successes = None
     if "episode_successes" in metrics and metrics["episode_successes"] is not None:
@@ -262,10 +251,114 @@ def _load_metrics(metrics_root: Path, model: str, seed: int, n_tasks: int) -> tu
             if parts:
                 successes = parts
     if successes is None:
-        return None, path
+        return None
     if len(successes) < n_tasks:
         raise ValueError(f"{path}: only {len(successes)} episode_successes for {n_tasks} tasks")
-    return successes[:n_tasks], path
+    return successes[:n_tasks]
+
+
+def _read_eval_policy(eval_dir: Path) -> tuple[str | None, str | None]:
+    cfg_path = eval_dir / "eval_config.yaml"
+    if not cfg_path.is_file():
+        return None, None
+    cfg = yaml.safe_load(cfg_path.read_text()) or {}
+    policy = cfg.get("policy") if isinstance(cfg, dict) else None
+    if policy is None:
+        return None, None
+    policy_str = str(policy)
+    return policy_str, Path(policy_str).stem
+
+
+def _policy_stem_to_model(policy_stem: str, models: list[str]) -> str | None:
+    """Map a checkpoint stem (e.g. ``pusht_hjepa_l2_soca96_object``) to the requested arm."""
+    stem = str(policy_stem)
+    for model in sorted(models, key=len, reverse=True):
+        if stem == model or stem.startswith(model + "_"):
+            return model
+    return None
+
+
+def _discover_policy_mapped_metrics(
+    metrics_root: Path,
+    seed: int,
+    eval_subdir: str,
+    n_tasks: int,
+    models: list[str],
+) -> dict[str, dict]:
+    """Scan metrics_root/*/seed{seed}/{eval_subdir} and map eval dirs to arms by policy stem."""
+    candidate_dirs: list[Path] = []
+    if metrics_root.name == f"seed{seed}":
+        candidate_dirs.extend(sorted(metrics_root.glob(f"*/{eval_subdir}")))
+    else:
+        candidate_dirs.extend(sorted(metrics_root.glob(f"*/seed{seed}/{eval_subdir}")))
+    candidate_dirs.extend(sorted(metrics_root.glob(f"seed{seed}/*/{eval_subdir}")))
+    # Deduplicate while preserving order.
+    seen: set[Path] = set()
+    unique_dirs: list[Path] = []
+    for d in candidate_dirs:
+        if not d.is_dir():
+            continue
+        key = d.resolve()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_dirs.append(d)
+
+    mapped: dict[str, dict] = {}
+    for eval_dir in unique_dirs:
+        policy, stem = _read_eval_policy(eval_dir)
+        if not policy or not stem:
+            continue
+        model = _policy_stem_to_model(stem, models)
+        if model is None:
+            continue
+        metrics_path = eval_dir / "metrics.yaml"
+        if not metrics_path.is_file():
+            continue
+        successes = _load_metrics_from_path(metrics_path, n_tasks)
+        if successes is None:
+            continue
+        entry = {
+            "successes": successes,
+            "metrics_path": metrics_path,
+            "policy": policy,
+            "policy_stem": stem,
+            "eval_dir": eval_dir,
+        }
+        # Prefer the directory whose parent name matches the arm if duplicates exist.
+        existing = mapped.get(model)
+        parent_arm = next(
+            (part for part in (eval_dir.parent.name, eval_dir.parent.parent.name) if part in models),
+            None,
+        )
+        if existing is None or parent_arm == model:
+            mapped[model] = entry
+    return mapped
+
+
+def _load_metrics(
+    metrics_root: Path,
+    model: str,
+    seed: int,
+    n_tasks: int,
+    eval_subdir: str = "eval_l2",
+) -> tuple[list[bool] | None, Path | None, str | None, str | None]:
+    seed_dir = metrics_root / model / f"seed{seed}" / eval_subdir
+    candidates = [
+        seed_dir / "metrics.yaml",
+        metrics_root / f"seed{seed}" / model / eval_subdir / "metrics.yaml",
+        metrics_root / model / eval_subdir / "metrics.yaml",
+    ]
+    if metrics_root.name == f"seed{seed}":
+        candidates.insert(0, metrics_root / model / eval_subdir / "metrics.yaml")
+    path = next((p for p in candidates if p.is_file()), None)
+    if path is None:
+        return None, None, None, None
+    successes = _load_metrics_from_path(path, n_tasks)
+    policy, stem = _read_eval_policy(path.parent)
+    if successes is None:
+        return None, path, policy, stem
+    return successes, path, policy, stem
 
 
 def _rotation_bins(tasks: list[dict], successes: np.ndarray) -> dict:
@@ -377,16 +470,46 @@ def analyse_pusht_failures(
     seed: int = 42,
     num_tasks: int = 50,
     top_k: int = 10,
+    eval_subdir: str = "eval_l2",
+    resolve_by_policy: bool = False,
 ) -> dict:
     payload = torch.load(eval_trajs, map_location="cpu", weights_only=False)
     tasks = _extract_tasks(payload, num_tasks)
     n = len(tasks)
 
+    policy_map: dict[str, dict] = {}
+    if resolve_by_policy:
+        policy_map = _discover_policy_mapped_metrics(metrics_root, seed, eval_subdir, n, models)
+
     model_success: dict[str, np.ndarray] = {}
     model_metrics_path: dict[str, str | None] = {}
+    model_policy: dict[str, str | None] = {}
+    model_policy_stem: dict[str, str | None] = {}
+    model_resolved_by_policy: dict[str, bool] = {}
     missing_models: list[str] = []
     for model in models:
-        successes, path = _load_metrics(metrics_root, model, seed, n)
+        if resolve_by_policy and model in policy_map:
+            entry = policy_map[model]
+            model_success[model] = np.asarray(entry["successes"], dtype=bool)
+            model_metrics_path[model] = str(entry["metrics_path"])
+            model_policy[model] = entry["policy"]
+            model_policy_stem[model] = entry["policy_stem"]
+            model_resolved_by_policy[model] = True
+            continue
+        if resolve_by_policy and policy_map:
+            # Policy scan succeeded for other arms; do not fall back to a possibly swapped dir.
+            missing_models.append(model)
+            model_metrics_path[model] = None
+            model_policy[model] = None
+            model_policy_stem[model] = None
+            model_resolved_by_policy[model] = False
+            continue
+        successes, path, policy, stem = _load_metrics(
+            metrics_root, model, seed, n, eval_subdir=eval_subdir
+        )
+        model_policy[model] = policy
+        model_policy_stem[model] = stem
+        model_resolved_by_policy[model] = False
         if successes is None:
             missing_models.append(model)
             model_metrics_path[model] = str(path) if path is not None else None
@@ -396,7 +519,8 @@ def analyse_pusht_failures(
 
     if not model_success:
         raise FileNotFoundError(
-            f"No metrics.yaml found under {metrics_root} for models={models} seed={seed}"
+            f"No metrics.yaml found under {metrics_root} for models={models} seed={seed} "
+            f"eval_subdir={eval_subdir} resolve_by_policy={resolve_by_policy}"
         )
 
     models_loaded = [m for m in models if m in model_success]
@@ -405,6 +529,9 @@ def analyse_pusht_failures(
         succ = model_success[model]
         model_results[model] = {
             "metrics_path": model_metrics_path[model],
+            "policy": model_policy.get(model),
+            "policy_stem": model_policy_stem.get(model),
+            "resolved_by_policy": bool(model_resolved_by_policy.get(model, False)),
             "num_tasks": n,
             "num_successes": int(succ.sum()),
             "success_rate": _round(100.0 * float(succ.mean()), 2),
@@ -490,6 +617,8 @@ def analyse_pusht_failures(
         "eval_trajs": str(eval_trajs),
         "metrics_root": str(metrics_root),
         "seed": int(seed),
+        "eval_subdir": str(eval_subdir),
+        "resolve_by_policy": bool(resolve_by_policy),
         "num_tasks": n,
         "goal_offset_steps": payload.get("goal_offset_steps") if isinstance(payload, dict) else None,
         "eval_budget": payload.get("eval_budget") if isinstance(payload, dict) else None,
@@ -524,6 +653,7 @@ def _print_summary(result: dict) -> None:
     print("=" * 78)
     print(
         f"Push-T failure analysis: {result['num_tasks']} tasks | seed={result['seed']} | "
+        f"eval_subdir={result.get('eval_subdir')} resolve_by_policy={result.get('resolve_by_policy')} | "
         f"models={result['models_loaded']}"
     )
     if result["missing_models"]:
@@ -531,7 +661,10 @@ def _print_summary(result: dict) -> None:
     print("=" * 78)
     for model in result["models_loaded"]:
         m = result["models"][model]
-        print(f"\n[{model}] SR={m['success_rate']}% ({m['num_successes']}/{m['num_tasks']})")
+        print(
+            f"\n[{model}] SR={m['success_rate']}% ({m['num_successes']}/{m['num_tasks']})"
+            f" | policy={m.get('policy')} | metrics={m.get('metrics_path')}"
+        )
         bins = " | ".join(
             f"{label}: {v['success_rate']}% ({v['successes']}/{v['n_tasks']})"
             if v["n_tasks"]
@@ -573,6 +706,19 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--num-tasks", type=int, default=50)
     parser.add_argument("--top-k", type=int, default=10)
+    parser.add_argument(
+        "--eval-subdir",
+        default="eval_l2",
+        help="Evaluation subdirectory under each model/seed dir (e.g. eval_l2_pymunk730).",
+    )
+    parser.add_argument(
+        "--resolve-by-policy",
+        action="store_true",
+        help=(
+            "Map eval directories to model arms by reading eval_config.yaml's policy checkpoint "
+            "stem under metrics_root/*/seed{seed}/{eval_subdir}/ (handles swapped directories)."
+        ),
+    )
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--csv", type=Path, default=None)
     args = parser.parse_args()
@@ -588,6 +734,8 @@ def main():
         seed=args.seed,
         num_tasks=args.num_tasks,
         top_k=args.top_k,
+        eval_subdir=args.eval_subdir,
+        resolve_by_policy=args.resolve_by_policy,
     )
     _print_summary(result)
     if args.out is not None:

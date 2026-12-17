@@ -1207,3 +1207,316 @@ def test_resume_guardrail_ddp_worker_rank_does_not_trip_fresh(tmp_path, monkeypa
 
 
 
+
+
+def _make_tiny_pusht_dataset(tmp_path):
+    """Create a tiny 2-episode synthetic Push-T trajectory payload + ckpt for probe_deep tests."""
+    import numpy as np
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(
+            config_name="pusht_hjepa_l2_soca96",
+            overrides=["img_size=64", "patch_size=4"],
+        )
+    wm, _ = create_world_model(cfg)
+    wm.eval()
+    ckpt_path = tmp_path / "tiny_soca96_object.ckpt"
+    torch.save(wm, ckpt_path)
+
+    rng = np.random.default_rng(7)
+    episodes = []
+    for _ in range(2):
+        T = 6
+        state = np.zeros((T, 5), dtype=np.float32)
+        state[:, 0:2] = rng.uniform(40.0, 470.0, size=(T, 2)).astype(np.float32)
+        state[:, 2:4] = rng.uniform(40.0, 470.0, size=(T, 2)).astype(np.float32)
+        state[:, 4] = rng.uniform(-3.0, 3.0, size=(T,)).astype(np.float32)
+        episodes.append(
+            {
+                "pixels": torch.randint(0, 255, (T, 64, 64, 3), dtype=torch.uint8),
+                "state": torch.from_numpy(state),
+            }
+        )
+    pt_path = tmp_path / "tiny_pusht_val.pt"
+    torch.save({"format": "pusht_expert_eval_trajs_v1", "data": episodes}, pt_path)
+    return wm, ckpt_path, pt_path
+
+
+def test_probe_deep_post_projector_pooled_l2_alignment_and_cls_attn(tmp_path):
+    """probe_deep must emit pooled-post/L2/aligned features and final-4 [CLS] attention + split recall."""
+    import numpy as np
+    from scripts import probe_deep
+
+    wm, ckpt_path, pt_path = _make_tiny_pusht_dataset(tmp_path)
+    device = torch.device("cpu")
+
+    dataset = probe_deep.load_dataset(pt_path, max_episodes=2, frameskip=1)
+    wm.eval()
+    captured, meta = probe_deep._capture_features(
+        wm,
+        dataset,
+        env="pusht",
+        batch_size=4,
+        block_radius=2.0,
+        device=device,
+    )
+    assert meta["projector_found"] is True
+    for key in (
+        "cls_pre",
+        "cls_post",
+        "token_mean_all",
+        "token_max_all",
+        "token_mean_coarse",
+        "token_max_coarse",
+        "token_mean_fine",
+        "token_max_fine",
+        "block_coarse_mean",
+        "block_coarse_max",
+        "block_fine_mean",
+        "block_fine_max",
+        "l2_embed",
+        "l2_pre_proj",
+        "token_mean_all_post",
+        "token_mean_coarse_post",
+        "block_coarse_mean_post",
+        "block_fine_mean_post",
+        "token_mean_all_post_aligned",
+        "token_mean_coarse_post_aligned",
+        "block_coarse_mean_post_aligned",
+        "block_fine_mean_post_aligned",
+        "l2_from_token_mean_all",
+        "l2_from_block_coarse_mean",
+    ):
+        assert key in captured, f"missing feature {key}"
+        assert captured[key].shape == (12, 192)
+        assert np.isfinite(captured[key]).all()
+
+    projector = probe_deep._find_level1_projector(wm.get_level(1))
+    assert projector is not None
+    proj_in = torch.from_numpy(captured["token_mean_all"].astype(np.float32))
+    with torch.no_grad():
+        expected_post = projector(proj_in).numpy()
+    assert np.allclose(captured["token_mean_all_post"], expected_post, atol=1e-5)
+
+    cls_pre = captured["cls_pre"].astype(np.float64)
+    src = captured["token_mean_all"].astype(np.float64)
+    cls_mu, cls_sd = cls_pre.mean(0, keepdims=True), np.maximum(cls_pre.std(0, keepdims=True), 1e-6)
+    src_mu, src_sd = src.mean(0, keepdims=True), np.maximum(src.std(0, keepdims=True), 1e-6)
+    aligned_pre = (src - src_mu) / src_sd * cls_sd + cls_mu
+    with torch.no_grad():
+        expected_aligned = projector(torch.from_numpy(aligned_pre.astype(np.float32))).numpy()
+    assert np.allclose(captured["token_mean_all_post_aligned"], expected_aligned, atol=1e-5)
+    assert not np.allclose(captured["token_mean_all_post_aligned"], captured["token_mean_all_post"])
+
+    l2 = wm.get_level(2)
+    with torch.no_grad():
+        expected_l2_from_token = probe_deep._l2_encode_tensor(
+            l2, torch.from_numpy(captured["token_mean_all_post"])
+        ).numpy()
+    assert np.allclose(captured["l2_from_token_mean_all"], expected_l2_from_token, atol=1e-5)
+
+    attn = probe_deep._capture_cls_attention(wm, dataset, env="pusht", batch_size=4, device=device, radius=2.0)
+    assert attn["layers"] == [8, 9, 10, 11]
+    assert attn["num_frames"] == 12
+    mf = attn["mean_final4"]
+    assert abs(mf["cls_self"] + mf["spatial_total"] - 1.0) < 1e-4
+    assert abs((mf["agent"] + mf["block"] - mf["overlap"] + mf["background"]) - mf["spatial_total"]) < 1e-4
+    assert abs(mf["coarse"] + mf["fine"] - mf["spatial_total"]) < 1e-4
+    assert len(attn["per_layer"]) == 4
+
+    torch.manual_seed(123)
+    rng_before = torch.get_rng_state().clone()
+    modes_before = [m.training for m in wm.modules()]
+    split = probe_deep._capture_split_recall(wm, dataset, env="pusht", batch_size=4, device=device)
+    assert torch.equal(torch.get_rng_state(), rng_before)
+    assert [m.training for m in wm.modules()] == modes_before
+    assert split is not None and split["enabled"] is True
+    assert split["tokenizer"]["mode"] == "quadtree_b"
+    assert split["eval_mode"]["m_exploit"] == 8 and split["eval_mode"]["m_rand"] == 0
+    assert split["train_mode"]["m_exploit"] == 6 and split["train_mode"]["m_rand"] == 2
+    for section in (split["eval_mode"], split["train_mode"]["exploit_only_top6"], split["train_mode"]["full_top8"]):
+        for key in ("agent_recall_exact", "agent_recall_r1", "block_recall_exact", "block_recall_r1"):
+            assert 0.0 <= section[key] <= 1.0
+
+    # End-to-end JSON contract preservation + new fields.
+    res = probe_deep.evaluate_deep_checkpoint(
+        ckpt_path,
+        pt_path,
+        env="pusht",
+        max_episodes=2,
+        batch_size=4,
+        frameskip=1,
+        alphas=[1.0],
+        skip_nonlinear=True,
+        block_radius=2.0,
+        n_splits=2,
+        cls_attn=True,
+        device=device,
+    )
+    for key in (
+        "ckpt",
+        "h5",
+        "env",
+        "num_frames",
+        "num_episodes",
+        "frameskip",
+        "max_episodes",
+        "config",
+        "feature_meta",
+        "targets",
+        "legacy_probe_r2",
+        "deep",
+        "nonlinear",
+        "cls_attention",
+        "split_recall",
+    ):
+        assert key in res
+    assert res["num_frames"] == 12
+    assert res["config"]["cls_attn"] is True
+    for key in ("cls_pre", "cls_post", "token_mean_all", "block_fine_mean", "l2_embed", "l2_pre_proj",
+                "token_mean_all_post", "block_coarse_mean_post", "token_mean_all_post_aligned",
+                "l2_from_token_mean_all", "l2_from_block_coarse_mean"):
+        assert key in res["deep"], key
+    assert res["cls_attention"]["layers"] == [8, 9, 10, 11]
+    assert res["split_recall"]["enabled"] is True
+
+
+def test_probe_deep_uniform64_split_recall_none(tmp_path):
+    """Uniform-64 has no gaze/split tokenizer, so split_recall must be null and attention only coarse."""
+    from scripts import probe_deep
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(config_name="pusht_hjepa_l2_uniform64", overrides=["img_size=64", "patch_size=4"])
+    wm, _ = create_world_model(cfg)
+    wm.eval()
+    xs = torch.randint(0, 255, (4, 64, 64, 3), dtype=torch.uint8).numpy()
+    dataset = {
+        "pixels": xs,
+        "groups": __import__("numpy").array([0, 0, 1, 1], dtype="int64"),
+        "targets": {
+            "agent_xy": __import__("numpy").tile(__import__("numpy").array([[256.0, 256.0]], dtype="float32"), (4, 1)),
+            "block_xy": __import__("numpy").tile(__import__("numpy").array([[256.0, 256.0]], dtype="float32"), (4, 1)),
+        },
+    }
+    assert probe_deep._capture_split_recall(wm, dataset, env="pusht", batch_size=2, device=torch.device("cpu")) is None
+    attn = probe_deep._capture_cls_attention(wm, dataset, env="pusht", batch_size=2, device=torch.device("cpu"), radius=0.25)
+    assert attn["layers"] == [8, 9, 10, 11]
+    assert attn["mean_final4"]["fine"] == 0.0
+    assert abs(attn["mean_final4"]["coarse"] - attn["mean_final4"]["spatial_total"]) < 1e-4
+
+
+def test_analyze_pusht_failures_eval_subdir_resolve_by_policy_and_cli(tmp_path, monkeypatch):
+    """Failure analysis must honor swapped eval dirs via eval_config.yaml policy stems + --eval-subdir CLI."""
+    import json
+    import yaml
+    from scripts import analyze_pusht_failures as apf
+
+    arms = ["pusht_hjepa_l2", "pusht_hjepa_l2_soca96", "pusht_hjepa_l2_uniform64"]
+    # 6 synthetic tasks with varying rotation/translation geometry and finite state columns.
+    rng = __import__("numpy").random.default_rng(42)
+    data = []
+    for i in range(6):
+        init = __import__("numpy").array(
+            [
+                rng.uniform(50, 450),
+                rng.uniform(50, 450),
+                rng.uniform(50, 450),
+                rng.uniform(50, 450),
+                rng.uniform(-1.5, 1.0),
+            ],
+            dtype="float32",
+        )
+        delta = rng.uniform(0.1, 2.5)
+        goal = init.copy()
+        goal[0:2] = rng.uniform(50, 450, size=2)
+        goal[2:4] = init[2:4] + rng.uniform(-40, 40, size=2)
+        goal[4] = init[4] + delta
+        data.append({"state": torch.from_numpy(__import__("numpy").stack([init, goal], axis=0))})
+    eval_pt = tmp_path / "eval.pt"
+    torch.save({"data": data, "episodes_idx": list(range(6)), "start_steps": [0] * 6}, eval_pt)
+
+    root = tmp_path / "metrics_root"
+    subdir = "eval_l2_pymunk730"
+    spec = {
+        # directory arm -> (policy checkpoint stem actually evaluated, episode_successes)
+        "pusht_hjepa_l2": ("pusht_hjepa_l2_soca96_object", [True, True, True, False, False, False]),
+        "pusht_hjepa_l2_soca96": ("pusht_hjepa_l2_object", [True, True, False, False, False, False]),
+        "pusht_hjepa_l2_uniform64": ("pusht_hjepa_l2_uniform64_object", [True, False, False, False, False, False]),
+    }
+    for dir_arm, (policy_stem, successes) in spec.items():
+        d = root / dir_arm / "seed42" / subdir
+        d.mkdir(parents=True)
+        (d / "eval_config.yaml").write_text(
+            yaml.safe_dump({"policy": f"/drive/ckpts/{policy_stem}.ckpt"}),
+            encoding="utf-8",
+        )
+        (d / "metrics.yaml").write_text(
+            yaml.safe_dump({"episode_successes": successes, "success_rate": 100.0 * sum(successes) / len(successes)}),
+            encoding="utf-8",
+        )
+
+    res = apf.analyse_pusht_failures(
+        eval_pt,
+        root,
+        arms,
+        seed=42,
+        num_tasks=6,
+        eval_subdir=subdir,
+        resolve_by_policy=True,
+    )
+    assert res["eval_subdir"] == subdir
+    assert res["resolve_by_policy"] is True
+    # l2 arm must be resolved from the dir named soca96 (and vice versa).
+    by_arm = {m: res["models"][m] for m in arms}
+    assert by_arm["pusht_hjepa_l2"]["success_rate"] == 33.33
+    assert by_arm["pusht_hjepa_l2"]["policy_stem"] == "pusht_hjepa_l2_object"
+    assert by_arm["pusht_hjepa_l2"]["resolved_by_policy"] is True
+    assert "pusht_hjepa_l2_soca96/seed42/eval_l2_pymunk730" in by_arm["pusht_hjepa_l2"]["metrics_path"]
+    assert by_arm["pusht_hjepa_l2_soca96"]["success_rate"] == 50.0
+    assert by_arm["pusht_hjepa_l2_soca96"]["policy_stem"] == "pusht_hjepa_l2_soca96_object"
+    assert "pusht_hjepa_l2/seed42/eval_l2_pymunk730" in by_arm["pusht_hjepa_l2_soca96"]["metrics_path"]
+    assert by_arm["pusht_hjepa_l2_uniform64"]["success_rate"] == 16.67
+    assert res["missing_models"] == []
+
+    # Default eval_l2 subdir should not see pinned eval_l2_pymunk730 artifacts.
+    with pytest.raises(FileNotFoundError):
+        apf.analyse_pusht_failures(eval_pt, root, arms, seed=42, num_tasks=6)
+
+    # Requesting an extra arm while policy resolution succeeds must not silently fall back to a swapped dir.
+    extra = "pusht_hjepa_l2_extra"
+    d_extra = root / extra / "seed42" / subdir
+    d_extra.mkdir(parents=True)
+    (d_extra / "eval_config.yaml").write_text(yaml.safe_dump({"policy": "/x/pusht_hjepa_l2_object.ckpt"}))
+    (d_extra / "metrics.yaml").write_text(yaml.safe_dump({"episode_successes": [True] * 6}))
+    res2 = apf.analyse_pusht_failures(
+        eval_pt, root, arms + [extra], seed=42, num_tasks=6, eval_subdir=subdir, resolve_by_policy=True
+    )
+    assert extra in res2["missing_models"]
+    assert extra not in res2["models_loaded"]
+
+    # CLI flags must be accepted and written into the JSON output.
+    out_json = tmp_path / "failures.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "analyze_pusht_failures.py",
+            "--eval-trajs", str(eval_pt),
+            "--metrics-root", str(root),
+            "--models", *arms,
+            "--seed", "42",
+            "--num-tasks", "6",
+            "--eval-subdir", subdir,
+            "--resolve-by-policy",
+            "--out", str(out_json),
+        ],
+    )
+    apf.main()
+    cli = json.loads(out_json.read_text())
+    assert cli["eval_subdir"] == subdir and cli["resolve_by_policy"] is True
+    assert cli["models"]["pusht_hjepa_l2"]["policy_stem"] == "pusht_hjepa_l2_object"
+    assert cli["models"]["pusht_hjepa_l2_soca96"]["success_rate"] == 50.0

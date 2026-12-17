@@ -15,9 +15,215 @@ Reverse-chronological record of every **design & implementation choice, mistake,
    - **Diagnosed `block_ori` Gap (`xray_pusht_*`):** `socaJEPA-96` beats `Uniform-256` on `agent_xy` Ridge $R^2$ (`0.907 / 0.747` vs. `0.875 / 0.719`), **but** `block_ori` Ridge $R^2$ is `0.071 (pre) / -1.275 (post)` vs. `Uniform-256`'s `0.860 / 0.353` (`Uniform-64` is `0.295 / -0.449`).
 3. **Deep Push-T Diagnostics (`diagnostics_pusht/diagnostics_summary_s42.md`, `2,514` frames at `frameskip=1` + 50-task failure correlation):**
    - **Major bottleneck found (`[CLS]` pooling; mixed with global dilution/projector loss, not missing spatial features):** Spatial tokens inside `socaJEPA-96` encode `block_ori` strongly when pooled near the block (`block_coarse_mean` Ridge $R^2 = \mathbf{0.837}$, MLP $= \mathbf{0.866}$, kNN $= 0.776$), **but `[CLS]` drops it** (`cls_pre = 0.328` → `cls_post = 0.077` → `l2_embed = -0.299`). Global pooled tokens recover only part of the signal (`token_mean_all` Ridge $= \mathbf{0.670}$, MLP $= 0.622$, kNN $= 0.273$; `token_mean_coarse` $= 0.668$), well below oracle block-region pooling (`0.837`) and official `Uniform-256` (`cls_pre = 0.874`, `token_mean_all = 0.840`, `cls_post = 0.602`, `l2_embed = 0.404`). So plain `MeanPool` is expected to help but not close the gap; selective (gaze/attention) pooling plus checking what survives the projector is needed. `soca96` also fails specifically on large-rotation tasks (`75.0%` at `0–10°` → `15.15%` at `60–180°`, `r = -0.479, p = 0.0004`, vs. `Uniform-256` `r = -0.182, p = 0.205`), using pre-pin `eval_l2` metrics.
-   - **Open diagnostic gaps (follow-up audit):** (a) `Uniform-64` has no deep-probe or epoch-sweep artifacts (`deep_*uniform64*.json` / `epoch_*uniform64*.json` absent); only xray CLS probes (`block_ori 0.295 / -0.449`). (b) `failures_s42.json` and the rotation table still read pre-pin `eval_l2` metrics because `analyze_pusht_failures.py` hardcodes `eval_l2`; rerun on `eval_l2_pymunk730` after adding an `--eval-subdir` option. (c) The saved `eval_l2_pymunk730` directories are swapped by model name: `pusht_hjepa_l2_soca96/seed42/eval_l2_pymunk730` contains the `Uniform-256` `48.0%` run and `pusht_hjepa_l2/seed42/eval_l2_pymunk730` contains the `socaJEPA-96` `34.0%` run (verified via `eval_config.yaml` `policy:` field).
-4. **Next:** Hold Push-T seeds `43/44` until the pooling bottleneck is resolved. First run zero-training probes: add post-projector pooled features (`token_mean_all_post`, `token_mean_coarse_post`, `block_coarse_mean_post`) to `probe_deep.py` to test whether the existing projector/Level-2 preserves orientation if the readout pools spatial tokens; run deep probe for `Uniform-64`; and rerun failure correlation on pinned `eval_l2_pymunk730` results with correct model-to-directory mapping. Decision gate: if pooled post-projector `block_ori` stays high ($\gtrsim 0.65$), prototype a gaze/attention-pooled readout on the cheap Kaggle 10k smoke test (and recheck FourRoom gates); if it collapses ($\lesssim 0.45$), the projector is also a bottleneck and Cube seed `42` becomes valuable to test whether the orientation gap is systemic. Separately, check train-mode (`m_exploit=6, m_rand=2`) live block recall / CLS attention mass to test the split-flicker hypothesis.
+   - **Diagnostic gaps (resolved by follow-up below; pinned failure numbers in §Follow-up):** (a) `Uniform-64` deep probe + epoch sweep added; (b) `failures_s42_pinned.json` recomputed on `eval_l2_pymunk730` via `--resolve-by-policy`; (c) swapped eval dirs resolved by `eval_config.yaml` `policy:` stem mapping.
+4. **Next:** Hold Push-T seeds `43/44` until the pooling bottleneck is resolved. Follow-up zero-training probes are complete (below); decision gate passes on pooled post-projector `block_ori` (`0.795`), so prototype a gaze/attention-pooled readout on the cheap Kaggle 10k smoke test (and recheck FourRoom gates). If the pooled readout does not translate into planning SR, Cube seed `42` becomes valuable to test whether the orientation gap is systemic.
 
+### Follow-up Zero-Training Diagnostics (Pinned Eval, 2026-12-17)
+
+- **Tooling added:** `probe_deep.py` now emits post-projector pooled features (`token_mean_all_post`, `token_mean_coarse_post`, `block_coarse_mean_post`, `block_fine_mean_post`), stat-aligned projector features (`*_post_aligned` matched per-channel mean/std across the val set to `cls_pre`), L2-from-pooled features (`l2_from_token_mean_all`, `l2_from_block_coarse_mean`), and optional `--cls-attn` final-4 `[CLS]` attention-mass breakdown + live eval-vs-train split recall; all legacy JSON keys preserved. `analyze_pusht_failures.py` adds `--eval-subdir` (default `eval_l2`) and `--resolve-by-policy` reading `eval_config.yaml` `policy:` stems and recording `policy`, `policy_stem`, `resolved_by_policy`, `metrics_path`. `pusht_diagnostics.ipynb` exposes `EVAL_SUBDIR = "eval_l2_pymunk730"` and passes the new flags. Unit tests added in `h_jepa/tests/test_socajepa.py` (`54 passed`).
+- **Artifacts:** pinned deep probes for all three final checkpoints (`deep_*_s42.json`), Uniform-64 epoch sweep (`epoch_pusht_hjepa_l2_uniform64_s42_ep{1,3,5,7,9}.json`), and pinned policy-resolved failure analysis (`failures_s42_pinned.json`), under ignored `outputs/colab/pusht/diagnostics_pusht/pinned/`.
+
+All deep-probe numbers below are zero-training read-only probes on the saved seed-42 checkpoints over the full val set (`2,514` frames, `21` episodes, `frameskip=1`; GroupKFold-5 episode-disjoint; Ridge alpha sweep `[0.01 … 1000]` with best-R² reporting). `Uniform-256` is the official HF checkpoint; `socaJEPA-96` and `Uniform-64` are the scratch-trained L4 runs. Failure analysis uses the pinned `eval_l2_pymunk730` metrics (`pymunk==7.3.0`) with model-to-directory resolution via `eval_config.yaml` `policy:` stems (`--eval-subdir eval_l2_pymunk730 --resolve-by-policy`). *(In the saved `outputs/colab/pusht/` folders, `pusht_hjepa_l2_soca96/seed42/eval_l2_pymunk730` holds the `Uniform-256` `48.0%` run and `pusht_hjepa_l2/seed42/eval_l2_pymunk730` holds the `socaJEPA-96` `34.0%` run per each `eval_config.yaml`'s `policy:` field.)*
+
+#### Pinned Planning SR & Failure Geometry (`pymunk==7.3.0`, 50 fixed tasks)
+
+| Arm | Planning SR | Policy stem (`policy:` in eval config) | Rotation `0–10°` | `10–30°` | `30–60°` | `60–180°` | Rotation Pearson `r` (`p`) | Rotation Spearman `ρ` (`p`) | Rotation MW `p` | Block-translation `r` (`p`) | Block-translation MW `p` |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Uniform-256`** *(official)* | **`48.0%` (`24/50`)** | `pusht_hjepa_l2_object` | `25.0%` (`1/4`) | `60.0%` (`3/5`) | `62.5%` (`5/8`) | `45.45%` (`15/33`) | `-0.0304` (`0.8339`) | `-0.0222` (`0.8784`) | `0.8842` | `-0.2378` (`0.0964`) | `0.1710` |
+| **`socaJEPA-96`** | **`34.0%` (`17/50`)** | `pusht_hjepa_l2_soca96_object` | `75.0%` (`3/4`) | `80.0%` (`4/5`) | `37.5%` (`3/8`) | `21.21%` (`7/33`) | **`-0.4337` (`0.0017`)** | **`-0.4520` (`0.0010`)** | **`0.0016`** | **`-0.3905` (`0.0051`)** | **`0.0065`** |
+| **`Uniform-64`** | **`32.0%` (`16/50`)** | `pusht_hjepa_l2_uniform64_object` | `50.0%` (`2/4`) | `80.0%` (`4/5`) | `62.5%` (`5/8`) | `15.15%` (`5/33`) | **`-0.4578` (`0.0008`)** | **`-0.4472` (`0.0011`)** | **`0.0018`** | **`-0.3240` (`0.0217`)** | **`0.0234`** |
+
+- **Correlations under pinned eval:** Under `pymunk 7.3.0`, both scratch-trained arms retain a strong negative dependence on required T-block rotation and block translation, while `Uniform-256` shows no statistically significant geometry dependence. Under `pymunk 7.3.0`, `socaJEPA-96` (`34.0%`) is essentially tied with `Uniform-64` (`32.0%`, `+1` task) and trails `Uniform-256` (`48.0%`) by `14.0%`; the baseline gap was a contact-dynamics artifact of unpinned `pymunk 7.4.0`.
+- **Discordant-task geometry (`only-A success` vs `only-B success`, mean required rotation° / block translation):**
+  - `Uniform-256` vs `socaJEPA-96`: both success `13`, both fail `22`, only `Uniform-256` `11` (`110.35°` / `88.07`), only `socaJEPA-96` `4` (`33.93°` / `49.37`).
+  - `Uniform-256` vs `Uniform-64`: both success `10`, both fail `20`, only `Uniform-256` `14` (`109.42°` / `90.79`), only `Uniform-64` `6` (`57.99°` / `83.82`).
+  - `socaJEPA-96` vs `Uniform-64`: both success `10`, both fail `27`, only `socaJEPA-96` `7` (`80.24°` / `72.13`), only `Uniform-64` `6` (`75.98°` / `84.69`).
+
+#### Ridge Probing $R^2$ — All Pooled / Projector / Aligned / L2 Features
+
+Features: `*_post` are L1 `[CLS]` or pooled spatial tokens after the frozen Level-1 decoder projector (input to `l2_embed`); `*_post_aligned` are the same pooled tokens mean/std-matched per channel across the val set to `cls_pre` before the projector; `l2_from_token_mean_all` / `l2_from_block_coarse_mean` are encoded by Level-2 from those post-projector pooled vectors instead of `[CLS]`.
+
+**`agent_xy` Ridge $R^2$ (best alpha)**
+
+| Feature | Uniform-256 | socaJEPA-96 | Uniform-64 |
+| :--- | :---: | :---: | :---: |
+| `cls_pre` | 0.894 | 0.929 | 0.924 |
+| `cls_post` | 0.711 | 0.765 | 0.876 |
+| `token_mean_all` | 0.909 | 0.976 | 0.926 |
+| `token_mean_coarse` | — | 0.981 | 0.926 |
+| `block_coarse_mean` | — | 0.791 | 0.683 |
+| `block_fine_mean` | 0.852 | 0.837 | — |
+| `token_mean_all_post` | 0.910 | 0.972 | 0.928 |
+| `token_mean_coarse_post` | — | 0.979 | 0.928 |
+| `block_coarse_mean_post` | — | 0.660 | 0.641 |
+| `block_fine_mean_post` | 0.860 | 0.748 | — |
+| `token_mean_all_post_aligned` | 0.851 | 0.940 | 0.813 |
+| `token_mean_coarse_post_aligned` | — | 0.945 | 0.813 |
+| `block_coarse_mean_post_aligned` | — | 0.608 | 0.615 |
+| `block_fine_mean_post_aligned` | 0.848 | 0.676 | — |
+| `l2_embed` | 0.812 | 0.760 | 0.818 |
+| `l2_from_token_mean_all` | 0.892 | 0.951 | 0.914 |
+| `l2_from_block_coarse_mean` | — | 0.637 | 0.590 |
+
+**`block_xy` Ridge $R^2$ (best alpha)**
+
+| Feature | Uniform-256 | socaJEPA-96 | Uniform-64 |
+| :--- | :---: | :---: | :---: |
+| `cls_pre` | 0.830 | 0.765 | 0.804 |
+| `cls_post` | 0.574 | 0.191 | 0.499 |
+| `token_mean_all` | 0.933 | 0.792 | 0.738 |
+| `token_mean_coarse` | — | 0.797 | 0.738 |
+| `block_coarse_mean` | — | 0.507 | 0.286 |
+| `block_fine_mean` | 0.833 | 0.604 | — |
+| `token_mean_all_post` | 0.910 | 0.792 | 0.741 |
+| `token_mean_coarse_post` | — | 0.818 | 0.741 |
+| `block_coarse_mean_post` | — | 0.323 | 0.273 |
+| `block_fine_mean_post` | 0.653 | 0.549 | — |
+| `token_mean_all_post_aligned` | 0.817 | 0.691 | 0.509 |
+| `token_mean_coarse_post_aligned` | — | 0.696 | 0.509 |
+| `block_coarse_mean_post_aligned` | — | 0.201 | 0.260 |
+| `block_fine_mean_post_aligned` | 0.642 | 0.429 | — |
+| `l2_embed` | 0.564 | 0.324 | 0.408 |
+| `l2_from_token_mean_all` | 0.882 | 0.730 | 0.743 |
+| `l2_from_block_coarse_mean` | — | 0.202 | 0.013 |
+
+**`block_ori` Ridge $R^2$ (best alpha)**
+
+| Feature | Uniform-256 | socaJEPA-96 | Uniform-64 |
+| :--- | :---: | :---: | :---: |
+| `cls_pre` | 0.874 | 0.328 | 0.490 |
+| `cls_post` | 0.602 | 0.077 | 0.225 |
+| `token_mean_all` | 0.840 | 0.669 | 0.686 |
+| `token_mean_coarse` | — | 0.668 | 0.686 |
+| `block_coarse_mean` | — | **0.837** | **0.797** |
+| `block_fine_mean` | 0.868 | 0.499 | — |
+| `token_mean_all_post` | 0.751 | 0.660 | 0.621 |
+| `token_mean_coarse_post` | — | 0.632 | 0.621 |
+| `block_coarse_mean_post` | — | **0.795** | **0.723** |
+| `block_fine_mean_post` | 0.802 | 0.403 | — |
+| `token_mean_all_post_aligned` | 0.597 | 0.605 | 0.523 |
+| `token_mean_coarse_post_aligned` | — | 0.548 | 0.523 |
+| `block_coarse_mean_post_aligned` | — | **0.773** | **0.710** |
+| `block_fine_mean_post_aligned` | 0.775 | 0.393 | — |
+| `l2_embed` | 0.404 | -0.299 | -0.089 |
+| `l2_from_token_mean_all` | 0.596 | 0.598 | 0.608 |
+| `l2_from_block_coarse_mean` | — | **0.732** | 0.531 |
+
+**`block_ori` circular MAE (°) at best Ridge alpha**
+
+| Feature | Uniform-256 | socaJEPA-96 | Uniform-64 |
+| :--- | :---: | :---: | :---: |
+| `cls_pre` | 9.5 | 34.2 | 25.6 |
+| `cls_post` | 20.8 | 44.2 | 39.3 |
+| `token_mean_all` | 10.6 | 18.1 | 18.2 |
+| `token_mean_coarse` | — | 18.5 | 18.2 |
+| `block_coarse_mean` | — | **10.0** | **12.6** |
+| `block_fine_mean` | 9.9 | 25.1 | — |
+| `token_mean_all_post` | 12.7 | 18.8 | 20.4 |
+| `token_mean_coarse_post` | — | 19.4 | 20.4 |
+| `block_coarse_mean_post` | — | **13.1** | **16.7** |
+| `block_fine_mean_post` | 11.7 | 28.7 | — |
+| `token_mean_all_post_aligned` | 21.7 | 21.9 | 25.5 |
+| `token_mean_coarse_post_aligned` | — | 24.4 | 25.5 |
+| `block_coarse_mean_post_aligned` | — | **13.7** | **17.4** |
+| `block_fine_mean_post_aligned` | 13.0 | 29.8 | — |
+| `l2_embed` | 21.1 | 53.3 | 45.9 |
+| `l2_from_token_mean_all` | 18.0 | 20.7 | 21.6 |
+| `l2_from_block_coarse_mean` | — | **15.5** | 22.3 |
+
+#### Nonlinear Probes — kNN (`k=5/15/50` best) / MLP (best)
+
+**`agent_xy` kNN / MLP $R^2$**
+
+| Feature | Uniform-256 | socaJEPA-96 | Uniform-64 |
+| :--- | :---: | :---: | :---: |
+| `cls_pre` | 0.789 / 0.861 | 0.808 / 0.870 | 0.821 / 0.895 |
+| `cls_post` | 0.693 / 0.605 | 0.782 / 0.632 | 0.771 / 0.666 |
+| `token_mean_all` | 0.731 / 0.897 | 0.826 / 0.956 | 0.801 / 0.895 |
+| `block_fine_mean` | 0.698 / 0.847 | 0.546 / 0.807 | — |
+| `block_coarse_mean` | — | 0.511 / 0.751 | 0.407 / 0.592 |
+| `l2_embed` | 0.686 / 0.691 | 0.720 / 0.728 | 0.749 / 0.766 |
+
+**`block_xy` kNN / MLP $R^2$**
+
+| Feature | Uniform-256 | socaJEPA-96 | Uniform-64 |
+| :--- | :---: | :---: | :---: |
+| `cls_pre` | 0.713 / 0.609 | 0.690 / 0.470 | 0.729 / 0.594 |
+| `cls_post` | 0.591 / 0.314 | 0.469 / 0.221 | 0.481 / 0.251 |
+| `token_mean_all` | 0.739 / 0.783 | 0.327 / 0.724 | 0.353 / 0.613 |
+| `block_fine_mean` | 0.654 / 0.686 | 0.071 / 0.524 | — |
+| `block_coarse_mean` | — | -0.053 / 0.339 | 0.008 / 0.247 |
+| `l2_embed` | 0.579 / 0.344 | 0.447 / 0.251 | 0.474 / 0.291 |
+
+**`block_ori` kNN / MLP $R^2$**
+
+| Feature | Uniform-256 | socaJEPA-96 | Uniform-64 |
+| :--- | :---: | :---: | :---: |
+| `cls_pre` | 0.439 / 0.738 | -0.104 / 0.120 | -0.017 / 0.297 |
+| `cls_post` | 0.325 / 0.476 | -0.147 / 0.052 | -0.159 / 0.121 |
+| `token_mean_all` | -0.015 / 0.566 | 0.273 / 0.623 | 0.241 / 0.615 |
+| `block_fine_mean` | 0.630 / 0.846 | 0.487 / 0.543 | — |
+| `block_coarse_mean` | — | **0.776 / 0.868** | **0.704 / 0.810** |
+| `l2_embed` | 0.289 / 0.352 | -0.113 / -0.153 | -0.052 / -0.114 |
+
+#### Final-4-Layer `[CLS]` Attention Mass Breakdown (`radius = 0.25`, `2,514` frames)
+
+Layers are `[8, 9, 10, 11]` on all three encoders. `overlap` = tokens within radius of both agent and block; `spatial_total = 1 - cls_self`.
+
+| Arm | self | agent | block | background | overlap | spatial | coarse | fine |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Uniform-256 | 0.0090 | 0.2219 | 0.2349 | 0.5906 | 0.0564 | 0.9910 | — | — |
+| socaJEPA-96 | 0.0202 | 0.2070 | 0.2471 | 0.5927 | 0.0671 | 0.9798 | 0.8374 | 0.1424 |
+| Uniform-64 | 0.0376 | 0.1808 | 0.2568 | 0.5810 | 0.0562 | 0.9624 | 0.9624 | 0.0000 |
+
+| Arm | Layer | self | agent | block | background | overlap | coarse | fine |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Uniform-256 | 8 | 0.0126 | 0.1761 | 0.2279 | 0.6203 | 0.0368 | — | — |
+| Uniform-256 | 9 | 0.0069 | 0.1139 | 0.2875 | 0.6432 | 0.0515 | — | — |
+| Uniform-256 | 10 | 0.0152 | 0.2428 | 0.3105 | 0.4990 | 0.0675 | — | — |
+| Uniform-256 | 11 | 0.0012 | 0.3548 | 0.1138 | 0.6000 | 0.0699 | — | — |
+| socaJEPA-96 | 8 | 0.0188 | 0.1756 | 0.3362 | 0.5502 | 0.0808 | 0.8796 | 0.1016 |
+| socaJEPA-96 | 9 | 0.0195 | 0.2258 | 0.1364 | 0.6661 | 0.0478 | 0.8142 | 0.1663 |
+| socaJEPA-96 | 10 | 0.0343 | 0.1347 | 0.2992 | 0.5913 | 0.0594 | 0.8651 | 0.1007 |
+| socaJEPA-96 | 11 | 0.0083 | 0.2918 | 0.2167 | 0.5634 | 0.0803 | 0.7904 | 0.2012 |
+| Uniform-64 | 8 | 0.0475 | 0.2113 | 0.1892 | 0.6011 | 0.0491 | 0.9525 | 0.0000 |
+| Uniform-64 | 9 | 0.0398 | 0.1821 | 0.2783 | 0.5523 | 0.0525 | 0.9602 | 0.0000 |
+| Uniform-64 | 10 | 0.0353 | 0.1560 | 0.3366 | 0.5411 | 0.0690 | 0.9647 | 0.0000 |
+| Uniform-64 | 11 | 0.0278 | 0.1738 | 0.2231 | 0.6297 | 0.0543 | 0.9722 | 0.0000 |
+
+- `[CLS]` attention is **not block-starved**: block-attending mass is `0.235` (Uniform-256), `0.247` (socaJEPA-96), `0.257` (Uniform-64), with agent mass `0.222` / `0.207` / `0.181` and ~`0.59` on background. `socaJEPA-96` routes `83.7%` of spatial attention to coarse tokens and `14.2%` to fine tokens.
+
+#### Split/Gaze Recall: Eval Mode (`m=8, m_rand=0`) vs Train Mode (`m_exploit=6, m_rand=2`)
+
+Live `socaJEPA-96` split recall on `2,514` val frames (`quadtree_b`, `num_splits=8`, `num_rand_splits=2`; only the split tokenizer toggled between modes, model remained in eval):
+
+| Mode / subset | Agent exact | Agent r1 | Block exact | Block r1 |
+| :--- | :---: | :---: | :---: | :---: |
+| Eval (`m_exploit=8, m_rand=0`) | `1.0000` | `1.0000` | **`0.7080`** | **`0.9654`** |
+| Train, exploit-only top-6 | `1.0000` | `1.0000` | `0.5708` | `0.9344` |
+| Train, full top-8 (`6 exploit + 2 rand`) | `1.0000` | `1.0000` | `0.5863` | `0.9519` |
+
+- The 2 random splits in train mode **lower** live block recall (`0.708 → 0.586` exact, `0.965 → 0.952` r1), so the split-flicker hypothesis is weakened: eval-mode gaze already locks onto the block well, and training-time random splits slightly dilute recall. `Uniform-64` and `Uniform-256` have no split tokenizer (`split_recall = null`).
+
+#### Uniform-64 Epoch Sweep (`epochs 1/3/5/7/9`, `frameskip=5`, `512` frames / `21` episodes, `--skip-nonlinear`)
+
+| Epoch | Frames | `agent_xy` `cls_pre` | `block_xy` `cls_pre` / `cls_post` | `block_xy` `block_coarse_mean` | `block_ori` `cls_pre` / `cls_post` | `block_ori` `block_coarse_mean` pre / post / aligned | `block_ori` `l2_embed` | `block_ori` `l2_from_token_mean_all` / `l2_from_block_coarse_mean` | `cls_post` circ MAE° |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | 512 | 0.968 | 0.798 / 0.540 | 0.286 | 0.011 / -0.070 | 0.606 / 0.550 / 0.520 | -0.138 | -0.211 / 0.468 | 52.9 |
+| 3 | 512 | 0.952 | 0.771 / 0.462 | 0.358 | 0.147 / 0.020 | 0.695 / 0.627 / 0.617 | -0.099 | 0.198 / 0.482 | 49.4 |
+| 5 | 512 | 0.947 | 0.817 / 0.469 | 0.280 | 0.410 / 0.110 | 0.780 / 0.684 / 0.660 | -0.053 | 0.552 / 0.583 | 45.4 |
+| 7 | 512 | 0.931 | 0.813 / 0.472 | 0.255 | 0.459 / 0.189 | 0.783 / 0.701 / 0.686 | 0.010 | 0.593 / 0.560 | 43.0 |
+| 9 | 512 | 0.925 | 0.807 / 0.481 | 0.254 | 0.468 / 0.198 | 0.782 / 0.694 / 0.680 | 0.025 | 0.582 / 0.521 | 42.6 |
+
+- `Uniform-64` develops block-region orientation late (`block_coarse_mean` `0.606 → 0.782` pre-projector; `0.550 → 0.694` post; `0.520 → 0.680` aligned), while `[CLS]`/`l2_embed` remain weak. `socaJEPA-96`'s previously recorded sweep (`epoch_pusht_hjepa_l2_soca96_s42_ep*.json`) showed `block_fine_mean` `block_ori` `0.234 → 0.481 → 0.470` while `cls_post` (`-1.05 → -1.27`) and `l2_embed` (`-0.223 → -0.103`) never picked it up.
+
+#### Decision-Gate Interpretation
+
+- **The projector does NOT destroy pooled block-region orientation.** `socaJEPA-96` `block_coarse_mean_post` `block_ori` R² = **`0.795`** (stat-aligned `0.773`), and feeding that pooled vector through Level-2 gives `l2_from_block_coarse_mean` = **`0.732`** — both above the `0.65` gate, with circular MAE `13.1°` / `15.5°`. `Uniform-64` gives `0.723` / `0.710` / `0.531`, and `Uniform-256`'s pooled features retain `0.751–0.802`. So the failure is specifically **`[CLS]`-only aggregation for the planning embedding**, not missing spatial features or a projector that erases orientation.
+- **Yet global mean pooling is not enough:** `token_mean_all_post` `block_ori` is only `0.660` (`soca96`), `0.621` (`Uniform-64`), `0.751` (`Uniform-256`), and `l2_from_token_mean_all` is `0.598` / `0.608` / `0.596` — below `block_coarse_mean_post` (`0.795`) and below `Uniform-256`'s `[CLS]` (`0.874`). Plain `MeanPool` is expected to help but not close the gap.
+- **Attention is already placed on the block** (`0.247` final-4 `[CLS]` mass vs `0.207` agent), and split-flicker is not the primary cause. **Next action according to the gate:** prototype a **gaze/attention-pooled readout** (or block-coarse pooled readout) on the cheap Kaggle 10k smoke test and recheck FourRoom gates; hold Push-T seeds `43/44` until a pooled readout closes the `block_ori` planning gap. If the pooled readout does not translate into planning SR, Cube seed `42` becomes valuable to test whether the orientation gap is systemic across pixel-contact domains.
+
+- **Updated decision-gate next step:** pooled post-projector `block_ori` stays high (`socaJEPA-96 block_coarse_mean_post = 0.795`, aligned `0.773`, `l2_from_block_coarse_mean = 0.732` > `0.65` gate), so the projector does not destroy block-region pooled orientation; the bottleneck is `[CLS]`-only aggregation. Prototype a gaze/attention-pooled readout on the cheap Kaggle 10k smoke test (and recheck FourRoom gates); hold Push-T seeds `43/44` until that resolves the planning gap. Absence of split-flicker (`train full top-8 block exact 0.586` vs eval `0.708`) and adequate `[CLS]` block attention mass (`0.247`) rule out those hypotheses.
 ---
 
 ## 2026-12-17 — Push-T Stage-1 Seed `42` (`socaJEPA-96` & `Uniform-64`): Negative SR & Block-Pose Probe Flag

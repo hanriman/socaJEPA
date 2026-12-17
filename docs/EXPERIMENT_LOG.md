@@ -1,6 +1,59 @@
 # socaJEPA Research & Experiment Log (Latest First)
 
-Reverse-chronological record of every **design & implementation choice, mistake, fix, and empirical finding** in **socaJEPA**. Latest entries always go at the top. For the full technical specification see [spec.md](spec.md).
+Reverse-chronological record of every **design & implementation choice, mistake, fix, and empirical finding** in **socaJEPA**. Latest entries always go at the top. For the full technical specification see [spec.md](spec.md); for compiled tables see [RESULTS.md](RESULTS.md).
+
+---
+
+## 2026-12-17 — Push-T Stage-1 Seed `42` (`socaJEPA-96` & `Uniform-64`): Negative SR & Block-Pose Probe Flag
+
+### Runs Completed (`Colab L4`, `bf16-mixed`, `bs=128`, `9 epochs`)
+- **`pusht_hjepa_l2_soca96` (`seed 42`)** and **`pusht_hjepa_l2_uniform64` (`seed 42`)** both finished `9 × 13,292 = 119,628` steps, saved epoch `1–9` + final `*_object.ckpt`, and produced all 50 eval chunk JSONs. Eval configs are identical to the official `pusht_hjepa_l2` run except for the checkpoint `policy` path.
+- Both new runs auto-resumed mid-epoch from `lightning_resume/last.ckpt` with Lightning's “checkpoint ended before the epoch ended and your dataloader is not resumable” warning. `train_efficiency.json` was overwritten on resume (only epochs 5–8 remain, epoch 5 `epoch_sec = 0`); full epoch times are stitched from notebook outputs and resumed logs.
+
+### Empirical Results (`seed 42`, same 50 fixed tasks)
+| Arm | Planning SR | Successes | Mean Steps-to-Success | Eval Time | L1 / L2 Solver Compute | Profile VRAM Alloc / Res | Train Median Step |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Uniform-256` *(Official HF, eval-only)* | **`34.0%`** | `17/50` | `74.12` | `2,109.0 s` | `603.8 / 1,458.6 s` | `19.037 / 19.416 GB` | `881.1 ms` *(profile)* |
+| **`socaJEPA-96`** | **`28.0%`** | `14/50` | `76.07` | `2,138.6 s` | `574.7 / 1,512.2 s` | **`9.232 / 9.695 GB`** | **`625.6 ms`** *(profile; `676.0 ms` train median)* |
+| `Uniform-64` | **`24.0%`** | `12/50` | `76.92` | `2,298.1 s` | `664.9 / 1,579.4 s` | **`6.381 / 6.814 GB`** | **`377.1 ms`** *(profile; `419.4 ms` train median)* |
+
+- **Headline:** Push-T seed 42 is a **negative result for `socaJEPA-96` vs local official `Uniform-256`** (`28.0%` vs `34.0%`, −6 pp), though `socaJEPA-96` beats `Uniform-64` by +4 pp. All pairwise differences are statistically indistinguishable on 50 paired tasks (exact McNemar: `Uniform-256` vs `socaJEPA-96` `p = 0.607`; `Uniform-256` vs `Uniform-64` `p = 0.267`; `socaJEPA-96` vs `Uniform-64` `p = 0.754`).
+- **Efficiency:** `socaJEPA-96` still cuts L4 profile peak VRAM by ~52% (`9.23` vs `19.04 GB`), runs ~1.41× faster by profile step (`625.6` vs `881.1 ms`), and uses `1.231` vs `3.395` L1 GFLOPs (`2.76×` fewer). Planner solver totals are not clean speed metrics because total optimizer iterations differ (`31,741` / `31,326` / `32,448`).
+- **Baseline gap audit:** local official `Uniform-256` `34.0%` vs paper `45.3 ± 1.3%` was checked against the official artifacts. The 50-task payload checksum matches HF (`588e8db4...`), checkpoint/normalizer SHA-256 match HF, and eval config/code paths match upstream. However, paper `45.3%` predates upstream's post-paper `predictor_context=train` config (fresh 3-seed context-1 `39.3%` → context-train `44.0%`), and upstream leaves `pymunk` unpinned: the Dec-15 Colab venv likely resolved `7.4.0` (Munk2D `2.4.1`) instead of paper-era `7.3.0` (Munk2D `2.0.1`), altering Push-T contact dynamics; notebook torch was also `2.7.1+cu126` vs upstream README `cu128`.
+- **Eval environment pin & provenance:** pinned `pymunk==7.3.0` in `pyproject.toml`; `pusht_eval.ipynb` / `pusht_diagnostics.ipynb` now install `torch 2.7.1+cu128` and assert `pymunk==7.3.0`; `planning_eval.py` writes `eval_environment.json` with package versions, GPU info, and checkpoint/normalizer/eval-payload SHA-256 fingerprints. `pusht_eval.ipynb` defaults to re-validating official `Uniform-256` seed `42` into fresh `eval_l2_pymunk730` so old `eval_l2/chunks` are not reused.
+
+### X-Ray / Diagnostics
+- **Health (all `"N"`):** `socaJEPA-96` `erank(H)/erank(Z) = 88.96/92.79`, `f_H = 0.7647`, `cos_Z = 0.0095`; `Uniform-64` `88.54/91.04`, `0.7585`, `0.0094`; official `81.27/88.29`, `0.7305`, `0.0124`.
+- **Ridge $R^2$ (`pre H` / `post Z1`, `512` val frames):**
+  - `socaJEPA-96`: `agent_xy 0.907/0.747`, **`block_xy 0.729/0.141`**, **`block_ori 0.071/-1.275`**.
+  - `Uniform-64`: `agent_xy 0.920/0.837`, `block_xy 0.764/0.463`, `block_ori 0.295/-0.449`.
+  - `Uniform-256`: `agent_xy 0.875/0.719`, `block_xy 0.835/0.580`, `block_ori 0.860/0.353`.
+- **Flag:** block-pose probing collapses after the projector on both new arms, worst on `socaJEPA-96` (`block_ori` post `-1.275`; `block_xy` post `0.141`), while agent pose stays healthy. Pre-projector `block_ori` is already weak for both scratch-trained SocaViT arms (`0.071` / `0.295`) versus official (`0.860`). Ridge $R^2$ is scale-invariant, so negative values reflect genuine out-of-episode prediction failure, not a variance artifact.
+- **Not an optimization or gaze failure:** training losses/health are healthy, `h3_ste_grad_norm = 5.343e-4` is finite/nonzero, and `socaJEPA-96` gaze recalls agent `100%` live/goal and block live exact `70.7%` / r1 `95.9%`, goal exact `100%` / r1 `100%` (`top8_mass` `97.9%` / `95.7%`, entropy `1.30` / `1.39`). The failure is decodable block pose in CLS/projector, not missing attention.
+- **Working hypothesis:** `socaJEPA-96`'s 8 adaptive fine cells (and `Uniform-64`'s zero fine cells) do not provide enough sustained 14 px detail on the T-block to learn orientation/fine block geometry in CLS, while official `Uniform-256` sees all 256 fine tokens; the projector then compresses pose further. Caveat: the probe tests only linear CLS `H`/`Z1` readout on 512 frames, not token-level features, Level-2 embeddings, or nonlinear readout.
+
+### Cheap Diagnostics Tooling (Ready to Run)
+- Added `h_jepa/scripts/probe_deep.py` (token-level / block-region / Level-2 features for SocaViT & official HF ViT; Ridge `alpha` sweep + per-dim & target-standardized $R^2$ + circular angle MAE; kNN/MLP nonlinear probes; legacy CLS probe keys preserved) and `h_jepa/scripts/analyze_pusht_failures.py` (rotation bins, Pearson/Spearman/Mann-Whitney correlations, discordant tasks; pure Python/NumPy/SciPy).
+- Added `notebooks/colab/pusht/pusht_diagnostics.ipynb`: smoke test → all-val-frame deep probes → epoch sweep (`1/3/5/7/9 @ frameskip=5`) → failure correlation, writing artifacts under Drive `outputs/diagnostics_pusht/`. **Commit/push before running on Colab.**
+
+### Next (before seeds `43/44`)
+1. Re-run official `Uniform-256` seed `42` under the pinned eval environment (`pymunk==7.3.0`, `torch 2.7.1+cu128`) via `notebooks/colab/pusht/pusht_eval.ipynb`, writing fresh `eval_l2_pymunk730` results and `eval_environment.json`; verify the baseline moves toward the upstream fresh ~`44%` context-train anchor. Do not reuse old `eval_l2/chunks` or run diagnostics yet.
+2. Once baseline is reconciled, run `notebooks/colab/pusht/pusht_diagnostics.ipynb` for the cheap diagnostics on saved checkpoints: token-level / mean-pooled / block-region probes + Level-2 embeddings; nonlinear probes and per-episode-mean baselines; ridge `alpha`/target-standardization/per-dimension $R^2$ sweeps on all val frames; epoch-checkpoint (`1/3/5/7/9`) probe trajectory; correlate failed tasks with required block rotation from `assets/eval_trajs/pusht/goal_offset_75_val.pt`.
+3. Do not spend ~30–40 GPU-hours/seed on seeds `43/44` until the block-pose probe result is understood; hold Push-T `rand96` / `idm_only` and FourRoom ablations accordingly.
+
+---
+
+## 2026-12-15 — Stage-0 Complete (FourRoom `L4`, `seed 42`) & Push-T `Uniform-256` Calibration
+
+### Empirical Results (Colab `L4`, `bf16-mixed`, `bs=128`, `seed 42`)
+1. **FourRoom Stage-0 Complete (All 4 Arms, 50-Task MPC + X-Ray):**
+   - **`socaJEPA-96` (`fourroom_hjepa_l2_soca96`, 7 ep):** **`90.0%` (`45/50`)** planning SR, `status = "N"` (`erank(H) = 60.51`, `erank(Z) = 91.17`, `f_H = 0.7501`), `xy R^2 = 0.9938 / 0.9880`, **`distractor0_xy R^2 = -0.3543 / -0.6724`**, `100.0%` exact live & goal agent recall, `h3_ste_grad_norm = 1.088e-5`, `-52.1%` L4 profile alloc VRAM (`9.08 GB` vs `18.96 GB`), `1.41×` faster step. **All 5 Stage-0 gates pass.**
+   - **`Uniform-256` (`fourroom_hjepa_l2`, downloaded official ckpt):** `86.0%` (`43/50`) planning SR, `status = "O"` (`erank(H) = 42.70`, `erank(Z) = 83.68`, `f_H = 0.1538`), `xy R^2 = 0.9954 / 0.9887`, `distractor0_xy R^2 = 0.7264 / 0.1276` (heavy distractor encoding in `H`).
+   - **`Random-Split-96` (`fourroom_hjepa_l2_rand96`, 7 ep):** **`0.0%` (`0/50`)** planning SR, `xy R^2 = -0.1492 / -0.1455` (world-model `total_loss` plateaued at `~2.0` vs `~0.5` for `soca96` because ungrounded random fine splits inject frame-to-frame token noise). Decisively proves **RQ2** on FourRoom: learned focus (`+90.0%` over `Random-Split-96`) is essential.
+   - **`Uniform-64` (`fourroom_hjepa_l2_uniform64`, 7 ep):** **`94.0%` (`47/50`)** planning SR (`status = "O"`, `f_H = 0.4870`, `xy R^2 = 0.9972 / 0.9862`). Because FourRoom has a large `~14px` high-contrast red dot and thick static walls, an `8×8` coarse grid (`112×112` effective clarity) is already sufficient to resolve `(x, y)` without token-selection jitter — making **Push-T** (which requires fine $20^\circ$ T-block orientation & contact geometry) the critical **Stage-1** test comparing `socaJEPA-96` vs. `Uniform-64`.
+2. **Push-T Official `Uniform-256` Calibration (`pusht_hjepa_l2`, `seed 42`):**
+   - **`34.0%` (`17/50`)** planning SR (`74.12` mean steps-to-success, `2,109s` eval), `status = "N"` (`erank(H) = 81.27`, `erank(Z) = 88.29`, `f_H = 0.7305`), Ridge $R^2$: `agent_xy = 0.875 / 0.719`, `block_xy = 0.835 / 0.580`, `block_ori = 0.860 / 0.353`.
+3. **Next:** Run **Stage 1** — `pusht_hjepa_l2_soca96` & `pusht_hjepa_l2_uniform64` (and `rand96` / `idm_only`) on Colab `L4` via `pusht_train.ipynb`, plus FourRoom ablations (`qta88`, `ste_only`).
 
 ---
 

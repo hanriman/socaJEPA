@@ -4,7 +4,7 @@
 
 Built directly on upstream [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) (`H-JEPA L2`) for exact 1-to-1 comparison against official pretrained `H-JEPA 2` (`Uniform-256`) checkpoints (`jepa-world-models/h-jepa`, seeds `42, 43, 44`).
 
-See [docs/spec.md](docs/spec.md) for the complete technical specification and [docs/EXPERIMENT_LOG.md](docs/EXPERIMENT_LOG.md) for the 19-run tracker.
+See [docs/spec.md](docs/spec.md) for the complete technical specification, [docs/RESULTS.md](docs/RESULTS.md) for compiled result tables and metrics, and [docs/EXPERIMENT_LOG.md](docs/EXPERIMENT_LOG.md) for the 19-run tracker.
 
 ## Architecture Highlights
 

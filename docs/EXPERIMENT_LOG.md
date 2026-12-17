@@ -4,6 +4,21 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-17 — Push-T `socaJEPA-96` & `Uniform-64` (`seed 42`, `L4`), `pymunk 7.3.0` Calibration & `block_ori` Gap
+
+### Empirical Results (Colab `L4`, `bf16-mixed`, `bs=128`, `seed 42`)
+1. **`pymunk==7.3.0` Pin & Eval Directory Note:**
+   - Under `pymunk==7.3.0` (commit `71e638f`), official `Uniform-256` (`pusht_hjepa_l2_object.ckpt`, saved in `soca96/seed42/eval_l2_pymunk730` due to swapped `output.dir`) jumped from `34.0%` → **`48.0%` (`24/50`)** (matching upstream `45.3 ± 1.3%`), while `socaJEPA-96` (`pusht_hjepa_l2_soca96_object.ckpt`, saved in `pusht_hjepa_l2/seed42/eval_l2_pymunk730`) jumped from `28.0%` → **`34.0%` (`17/50`)**.
+2. **Push-T `socaJEPA-96` (`9` ep, `119,628` steps) & `Uniform-64` (`9` ep):**
+   - **`socaJEPA-96`:** **`34.0%` (`17/50`, `pymunk 7.3.0`)** (`28.0%` pre-pin), `status = "N"` (`erank(H)=88.96`, `erank(Z)=92.79`, `f_H=0.7647`), `h3_ste_grad_norm = 5.343e-4`. Gaze lock-on succeeded on **both** entities: **`100.0%` live/goal agent recall** and **`70.7%` exact / `95.9%` r1 live (`100.0%` goal) T-block recall**.
+   - **`Uniform-64`:** **`32.0%` (`16/50`, `pymunk 7.3.0`)** (`24.0%` pre-pin `eval_l2`), `status = "N"` (`erank(H)=88.54`, `erank(Z)=91.04`, `f_H=0.7585`).
+   - **Diagnosed `block_ori` Gap (`xray_pusht_*`):** `socaJEPA-96` beats `Uniform-256` on `agent_xy` Ridge $R^2$ (`0.907 / 0.747` vs. `0.875 / 0.719`), **but** `block_ori` Ridge $R^2$ is `0.071 (pre) / -1.275 (post)` vs. `Uniform-256`'s `0.860 / 0.353` (`Uniform-64` is `0.295 / -0.449`).
+3. **Deep Push-T Diagnostics (`diagnostics_pusht/diagnostics_summary_s42.md`, `2,514` frames + 50-task failure correlation):**
+   - **Root cause found (`[CLS]` pooling bottleneck):** Spatial tokens inside `socaJEPA-96` **do** encode `block_ori` accurately (`block_coarse_mean` Ridge $R^2 = \mathbf{0.837}$, MLP $= \mathbf{0.866}$ vs. `Uniform-256`'s `0.874`), **but `[CLS]` drops it** (`cls_pre = 0.328 → cls_post = 0.077 → l2_embed = -0.299`), and `soca96` fails specifically on large-rotation tasks (`75.0%` at `0–10°` → `15.15%` at `60–180°`, `r = -0.479, p = 0.0004`, vs. `Uniform-256` `r = -0.182, p = 0.205`).
+4. **Next:** Hold Push-T seeds `43/44` until deciding whether to fix `[CLS]`/spatial pooling on Push-T or continue FourRoom (`s43/s44`, OOD) / Cube / AntMaze.
+
+---
+
 ## 2026-12-17 — Push-T Stage-1 Seed `42` (`socaJEPA-96` & `Uniform-64`): Negative SR & Block-Pose Probe Flag
 
 ### Runs Completed (`Colab L4`, `bf16-mixed`, `bs=128`, `9 epochs`)

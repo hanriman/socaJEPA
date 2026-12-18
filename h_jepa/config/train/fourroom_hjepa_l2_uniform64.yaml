@@ -10,6 +10,7 @@ level1:
     type: socajepa
     scale: ${encoder_scale}
     mode: uniform_64
+    pos_mode: sr_rope
     rope_base: 100.0
     rope_scale: 8.0
     gradient_checkpointing: false

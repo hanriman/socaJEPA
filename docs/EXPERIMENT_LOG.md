@@ -4,6 +4,26 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-18 — `pos_mode = "learned_quadtree"` in `SocaViT` & Kaggle `pusht-10k` Pilot Prep
+
+### Design Choice & Implementation
+1. **Factorized Learned Positional Embeddings (`h_jepa/models/socajepa/vit.py`):**
+   - Added a `pos_mode` switch (`"sr_rope"` default | `"learned_quadtree"`) to `SocaViT` (`SocaAttention` and `SocaBlock` accept `rope: RoPE | None = None`).
+   - Under `pos_mode="learned_quadtree"`, both 2D SR-RoPE and `GeomPosMLP` are disabled (`None`), isolating positional encoding as the clean delta from upstream `HFViT`. Spatial and `[CLS]` tokens receive factorized additive learned parameters (`trunc_normal_(std=0.02)`): `cls_pos` `(1, 1, D)`, `coarse_pos` `(1, 64, D)`, `quadrant_pos` `(1, 1, 4, D)` in row-major `(TL, TR, BL, BR)` child order matching `QuadTreeTokenizer`, and `scale_embed` `(2, D)` (`(1, D)` and `quadrant_pos=None` under `uniform_64` so DDP never sees unused parameters).
+   - Preserved bit-for-bit RNG/state-dict parity for default `pos_mode="sr_rope"` and legacy unpickled checkpoints (`getattr(self, "pos_mode", "sr_rope")`).
+2. **Configs & Diagnostic Tooling:**
+   - Exposed `pos_mode: sr_rope` in all 8 base `socajepa` Hydra train YAMLs (inherited by `qta88`, `ste_only`, `idm_only`), enabling CLI override `level1.encoder.pos_mode=learned_quadtree`.
+   - Guarded `apply_2d_rope` with `if rope is not None:` inside `h_jepa/scripts/probe_deep.py`'s `_capture_cls_attention` hook so `--cls-attn` works on `learned_quadtree` checkpoints.
+3. **Kaggle `T4 x2` Pilot Notebooks (`Hanifanrn/pusht-10k`):**
+   - Added `notebooks/kaggle/test/pusht_10k_pos_mode_pilot.ipynb` running matched `P0 (sr_rope)` vs. `Run B (learned_quadtree)` on `pusht_hjepa_l2_soca96` (`seed=42`, `bs=64×2=128`, `16-mixed`, `m_rand=2`) followed by `probe_latents.py`, `probe_deep.py --frameskip 1 --cls-attn`, split overlays, and an automated Gate 1 (`[CLS]` `block_ori` unlock) / Gate 2 (`block_coarse_mean` `block_ori` & `agent_xy` spatial sharpness within `±0.05` R²) scorecard.
+   - Updated `notebooks/kaggle/test/pusht_10k_smoke_test.ipynb` with `POS_MODE` and `RUN_DEEP_PROBE` configuration toggles.
+
+### Pre-Flight Verification & Next
+- Pre-flight CPU checks added to `h_jepa/tests/test_socajepa.py`: `sr_rope` bit-for-bit & legacy checkpoint compatibility, shapes & zero unused DDP params across `quadtree_b`/`quadtree_a`/`random_split`/`uniform_64`, quadrant corner alignment, gradient checkpointing, Hydra + H-JEPA E2E backward flow, and `probe_deep --cls-attn`.
+- **Next:** Push to `main`, run `pusht_10k_pos_mode_pilot.ipynb` on Kaggle `T4 x2`, and evaluate Gate 1 & Gate 2 before deciding between adopting `learned_quadtree` vs. prototyping `Run A` (`SR-RoPE` + RoPE-free `attn_pool`).
+
+---
+
 ## 2026-12-17 — Push-T `socaJEPA-96` & `Uniform-64` (`seed 42`, `L4`), `pymunk 7.3.0` Calibration & `block_ori` Gap
 
 ### Empirical Results (Colab `L4`, `bf16-mixed`, `bs=128`, `seed 42`)

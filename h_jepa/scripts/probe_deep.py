@@ -447,15 +447,17 @@ def _capture_cls_attention(
 
     def _soca_hook(layer_idx: int):
         def hook(module, args):
-            x_in, rope = args[0], args[1]
+            x_in = args[0]
+            rope = args[1] if len(args) > 1 else None
             with torch.no_grad():
                 h = module.norm1(x_in)
                 attn = module.attn
                 B, N, _ = h.shape
                 qkv = attn.qkv(h).reshape(B, N, 3, attn.heads, attn.head_dim).permute(2, 0, 3, 1, 4)
                 q, k, _ = qkv.unbind(0)
-                q = apply_2d_rope(q, rope)
-                k = apply_2d_rope(k, rope)
+                if rope is not None:
+                    q = apply_2d_rope(q, rope)
+                    k = apply_2d_rope(k, rope)
                 q_cls = q[:, :, :1, :]
                 logits = torch.matmul(q_cls, k.transpose(-2, -1)) * (attn.head_dim ** -0.5)
                 weights = torch.softmax(logits.float(), dim=-1)[:, :, 0, :].mean(dim=1)

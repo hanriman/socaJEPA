@@ -19,6 +19,7 @@ level1:
         scout_depth: 2
         scout_heads: 3
         ste_enabled: true
+        pos_mode: sr_rope
         rope_base: 100.0
         rope_scale: 8.0
         gradient_checkpointing: false

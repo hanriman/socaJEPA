@@ -18,7 +18,7 @@ for p in (str(REPO_ROOT), str(HJEPA_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from hjepa_utils import create_world_model, hjepa_forward
+from hjepa_utils import create_world_model, hjepa_forward, split_level1_soca_gaze_params
 from models.socajepa import (
     CoarseAttentionIDM,
     GeomPosMLP,
@@ -1520,3 +1520,286 @@ def test_analyze_pusht_failures_eval_subdir_resolve_by_policy_and_cli(tmp_path, 
     assert cli["eval_subdir"] == subdir and cli["resolve_by_policy"] is True
     assert cli["models"]["pusht_hjepa_l2"]["policy_stem"] == "pusht_hjepa_l2_object"
     assert cli["models"]["pusht_hjepa_l2_soca96"]["success_rate"] == 50.0
+
+
+def test_pos_mode_sr_rope_bit_for_bit_and_legacy_compat():
+    """Default SocaViT and explicit pos_mode='sr_rope' must match bit-for-bit, including legacy ckpts."""
+    torch.manual_seed(123)
+    m_default = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b", num_rand_splits=0)
+    torch.manual_seed(123)
+    m_explicit = SocaViT(
+        size="tiny", image_size=64, patch_size=4, mode="quadtree_b", num_rand_splits=0, pos_mode="sr_rope"
+    )
+
+    sd_def = m_default.state_dict()
+    sd_exp = m_explicit.state_dict()
+    assert list(sd_def.keys()) == list(sd_exp.keys())
+    for k in sd_def:
+        assert torch.equal(sd_def[k], sd_exp[k]), k
+    for forbidden in ("cls_pos", "coarse_pos", "quadrant_pos", "scale_embed"):
+        assert forbidden not in sd_def
+        assert getattr(m_default, forbidden) is None
+
+    x = torch.randn(2, 3, 64, 64)
+    m_default.eval()
+    m_explicit.eval()
+    assert torch.equal(m_default(x).last_hidden_state, m_explicit(x).last_hidden_state)
+
+    m_default.train()
+    m_explicit.train()
+    m_default(x).last_hidden_state.pow(2).mean().backward()
+    m_explicit(x).last_hidden_state.pow(2).mean().backward()
+    for (n1, p1), (n2, p2) in zip(m_default.named_parameters(), m_explicit.named_parameters()):
+        assert n1 == n2
+        if p1.grad is not None or p2.grad is not None:
+            assert p1.grad is not None and p2.grad is not None
+            assert torch.equal(p1.grad, p2.grad), n1
+
+    # Simulate unpickling a saved checkpoint from before pos_mode existed.
+    delattr(m_explicit, "pos_mode")
+    m_default.eval()
+    m_explicit.eval()
+    assert torch.equal(m_default(x).last_hidden_state, m_explicit(x).last_hidden_state)
+
+
+@pytest.mark.parametrize(
+    "mode,expected_tokens",
+    [
+        ("quadtree_b", 97),
+        ("quadtree_a", 89),
+        ("random_split", 97),
+        ("uniform_64", 65),
+    ],
+)
+def test_learned_quadtree_modes_shapes_grad_flow_and_ddp_safety(mode, expected_tokens):
+    """pos_mode='learned_quadtree' must work across all modes with zero unused params and full grad flow."""
+    for img_size, patch_size in [(224, 14), (64, 4)]:
+        m = SocaViT(size="tiny", image_size=img_size, patch_size=patch_size, mode=mode, pos_mode="learned_quadtree")
+        assert m.pos_mode == "learned_quadtree"
+        assert m.geom_pos_mlp is None and m.rope_periods is None
+        assert m.cls_pos.shape == (1, 1, 192)
+        assert m.coarse_pos.shape == (1, 64, 192)
+        if mode == "uniform_64":
+            assert m.quadrant_pos is None
+            assert m.scale_embed.shape == (1, 192)
+        else:
+            assert m.quadrant_pos.shape == (1, 1, 4, 192)
+            assert m.scale_embed.shape == (2, 192)
+        out_s = m(torch.randn(2, 3, img_size, img_size))
+        assert out_s.last_hidden_state.shape == (2, expected_tokens, 192)
+
+    torch.manual_seed(7)
+    m_tr = SocaViT(
+        size="tiny",
+        image_size=64,
+        patch_size=4,
+        mode=mode,
+        num_splits=8,
+        num_rand_splits=2 if mode != "uniform_64" else 0,
+        ste_enabled=True,
+        pos_mode="learned_quadtree",
+    )
+    m_tr.train()
+    x = torch.randn(2, 3, 64, 64)
+    out = m_tr(x)
+    out.last_hidden_state[:, 0].pow(2).mean().backward()
+
+    # DDP safety: every trainable parameter must receive a finite gradient.
+    for name, p in m_tr.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None, f"Unused parameter in DDP under mode={mode}: {name}"
+            assert torch.isfinite(p.grad).all(), f"Non-finite gradient in {name}"
+
+    assert m_tr.cls_pos.grad.norm().item() > 0.0
+    assert m_tr.coarse_pos.grad.norm().item() > 0.0
+    assert m_tr.scale_embed.grad[0].norm().item() > 0.0
+    if mode != "uniform_64":
+        assert m_tr.scale_embed.grad[1].norm().item() > 0.0
+        for q in range(4):
+            assert m_tr.quadrant_pos.grad[0, 0, q].norm().item() > 0.0, f"Missing grad for quadrant {q}"
+
+
+def test_learned_quadtree_quadrant_child_corner_alignment():
+    """quadrant_pos offsets (0..3) must match QuadTreeTokenizer's TL, TR, BL, BR child order."""
+    # 1. Cross-check tokenizer fine patch corner order against pixel impulses for all 4 children.
+    cell_r, cell_c = 3, 5
+    cell_id = cell_r * 8 + cell_c
+    m_qtb = SocaViT(
+        size="tiny",
+        image_size=64,
+        patch_size=4,
+        mode="quadtree_b",
+        num_splits=64,
+        num_rand_splits=0,
+        pos_mode="learned_quadtree",
+    )
+    m_qtb.eval()
+    with torch.no_grad():
+        m_qtb.tokenizer.patch_proj.weight.fill_(1.0)
+        m_qtb.tokenizer.patch_proj.bias.zero_()
+    for dr in range(2):
+        for dc in range(2):
+            q_expected = 2 * dr + dc
+            fy, fx = 2 * cell_r + dr, 2 * cell_c + dc
+            img = torch.zeros(1, 3, 64, 64)
+            img[:, :, fy * 4 : (fy + 1) * 4, fx * 4 : (fx + 1) * 4] = 1.0
+            tok = m_qtb.tokenizer(img)
+            active = tok.tokens[0, 64:].abs().sum(dim=-1) > 0
+            assert active.sum().item() == 1
+            k = int(torch.nonzero(active, as_tuple=False).item())
+            split_slot, q_tok = k // 4, k % 4
+            assert q_tok == q_expected
+            assert int(tok.split_indices[0, split_slot].item()) == cell_id
+            exp_cx = (2.0 * fx + 1.0) / 16.0 - 1.0
+            exp_cy = (2.0 * fy + 1.0) / 16.0 - 1.0
+            assert torch.allclose(tok.geom[0, 64 + k, :2], torch.tensor([exp_cx, exp_cy]), atol=1e-6)
+
+    # 2. Verify exact additive positional vectors entering block 0 for quadtree_b and quadtree_a.
+    for mode, n_splits in [("quadtree_b", 64), ("quadtree_a", 8)]:
+        m = SocaViT(
+            size="tiny",
+            image_size=64,
+            patch_size=4,
+            mode=mode,
+            num_splits=n_splits,
+            num_rand_splits=0,
+            pos_mode="learned_quadtree",
+        )
+        m.eval()
+        with torch.no_grad():
+            m.tokenizer.patch_proj.weight.zero_()
+            m.tokenizer.patch_proj.bias.zero_()
+            m.cls_token.fill_(1.0)
+            m.cls_pos.fill_(10.0)
+            for cid in range(64):
+                m.coarse_pos[0, cid].fill_(100.0 + cid)
+            for q in range(4):
+                m.quadrant_pos[0, 0, q].fill_(1000.0 * (q + 1))
+            m.scale_embed[0].fill_(10000.0)
+            m.scale_embed[1].fill_(20000.0)
+
+        captured = {}
+        handle = m.blocks[0].register_forward_pre_hook(lambda _mod, args: captured.setdefault("x", args[0].detach()))
+        try:
+            x = torch.randn(2, 3, 64, 64)
+            tok = m.tokenizer(x)
+            m(x)
+        finally:
+            handle.remove()
+
+        blk_in = captured["x"]
+        assert torch.allclose(blk_in[:, 0], m.cls_token.expand(2, -1, -1).squeeze(1) + m.cls_pos[0, 0])
+
+        split_idx = tok.split_indices
+        if mode == "quadtree_a":
+            n_kept = 64 - n_splits
+            for b in range(2):
+                split_set = set(split_idx[b].tolist())
+                kept_cids = [c for c in range(64) if c not in split_set]
+                for i, cid in enumerate(kept_cids):
+                    exp = m.coarse_pos[0, cid] + m.scale_embed[0]
+                    assert torch.allclose(blk_in[b, 1 + i], exp, atol=1e-5)
+                    r, c = cid // 8, cid % 8
+                    exp_geom = torch.tensor([(2.0 * c + 1.0) / 8.0 - 1.0, (2.0 * r + 1.0) / 8.0 - 1.0])
+                    assert torch.allclose(tok.geom[b, i, :2], exp_geom, atol=1e-6)
+        else:
+            n_kept = 64
+            for b in range(2):
+                for cid in range(64):
+                    assert torch.allclose(blk_in[b, 1 + cid], m.coarse_pos[0, cid] + m.scale_embed[0], atol=1e-5)
+
+        for b in range(2):
+            for s in range(n_splits):
+                cid = int(split_idx[b, s].item())
+                cr, cc = cid // 8, cid % 8
+                for q in range(4):
+                    tok_pos = 1 + n_kept + 4 * s + q
+                    exp = m.coarse_pos[0, cid] + m.quadrant_pos[0, 0, q] + m.scale_embed[1]
+                    assert torch.allclose(blk_in[b, tok_pos], exp, atol=1e-5)
+                    dr, dc = q // 2, q % 2
+                    fy, fx = 2 * cr + dr, 2 * cc + dc
+                    exp_geom = torch.tensor([(2.0 * fx + 1.0) / 16.0 - 1.0, (2.0 * fy + 1.0) / 16.0 - 1.0])
+                    assert torch.allclose(tok.geom[b, tok_pos - 1, :2], exp_geom, atol=1e-6)
+
+
+def test_learned_quadtree_grad_ckpt_hjepa_e2e_and_cls_attn():
+    """Verify gradient checkpointing, Hydra composition, H-JEPA E2E backward, and probe_deep --cls-attn."""
+    from scripts import probe_deep
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 3, 64, 64)
+    m1 = SocaViT(
+        size="tiny",
+        image_size=64,
+        patch_size=4,
+        mode="quadtree_b",
+        num_rand_splits=0,
+        gradient_checkpointing=False,
+        pos_mode="learned_quadtree",
+    )
+    m2 = SocaViT(
+        size="tiny",
+        image_size=64,
+        patch_size=4,
+        mode="quadtree_b",
+        num_rand_splits=0,
+        gradient_checkpointing=True,
+        pos_mode="learned_quadtree",
+    )
+    m2.load_state_dict(m1.state_dict())
+    o1, o2 = m1(x), m2(x)
+    assert torch.allclose(o1.last_hidden_state, o2.last_hidden_state, atol=1e-5)
+    o1.last_hidden_state[:, 0].pow(2).mean().backward()
+    o2.last_hidden_state[:, 0].pow(2).mean().backward()
+    for p1, p2 in zip(m1.parameters(), m2.parameters()):
+        if p1.grad is not None:
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5)
+
+    # Hydra composition + param-group routing + E2E forward/backward.
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(
+            config_name="pusht_hjepa_l2_soca96",
+            overrides=["level1.encoder.pos_mode=learned_quadtree", "img_size=64", "patch_size=4"],
+        )
+    wm, losses = create_world_model(cfg)
+    soca = wm.get_level(1).encoder.encoder
+    assert soca.pos_mode == "learned_quadtree"
+
+    wm_params, soca_gaze_params = split_level1_soca_gaze_params(wm.get_level(1))
+    wm_ids = {id(p) for p in wm_params}
+    gaze_ids = {id(p) for p in soca_gaze_params}
+    for p in (soca.cls_pos, soca.coarse_pos, soca.quadrant_pos, soca.scale_embed):
+        assert id(p) in wm_ids and id(p) not in gaze_ids
+
+    logged = {}
+    mod = SimpleNamespace(model=wm, global_step=0, log_dict=lambda d, **kw: logged.update(d), **losses)
+    batch = {
+        "pixels_level1": torch.randn(2, 7, 3, 64, 64),
+        "action_level1": torch.randn(2, 7, 10),
+    }
+    out = hjepa_forward(mod, batch, "train", cfg, normalize_batch=lambda b: None)
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+    for name, p in soca.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+    for name, p in wm.get_level(1).coarse_idm.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+
+    # probe_deep --cls-attn hook must run cleanly with rope=None.
+    wm.eval()
+    xs = torch.randint(0, 255, (4, 64, 64, 3), dtype=torch.uint8).numpy()
+    dataset = {
+        "pixels": xs,
+        "groups": __import__("numpy").array([0, 0, 1, 1], dtype="int64"),
+        "targets": {
+            "agent_xy": __import__("numpy").tile(__import__("numpy").array([[256.0, 256.0]], dtype="float32"), (4, 1)),
+            "block_xy": __import__("numpy").tile(__import__("numpy").array([[256.0, 256.0]], dtype="float32"), (4, 1)),
+        },
+    }
+    attn = probe_deep._capture_cls_attention(wm, dataset, env="pusht", batch_size=2, device=torch.device("cpu"), radius=0.25)
+    assert attn["layers"] == [8, 9, 10, 11]
+    assert abs(attn["mean_final4"]["coarse"] + attn["mean_final4"]["fine"] - attn["mean_final4"]["spatial_total"]) < 1e-4

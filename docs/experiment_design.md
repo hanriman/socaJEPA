@@ -67,7 +67,8 @@ flowchart TD
 | Status | Purpose | Benchmark & Hardware | Config (`CONFIG_NAME`) | Budget | Notebook Needed |
 | :---: | :--- | :--- | :--- | :--- | :--- |
 | ✅ Done | FourRoom mini end-to-end check | FourRoom (`T4 x2`) | `fourroom_hjepa_l2_soca96` (or controls) | `100k`–`250k` transitions, `3–4 ep`, `5` eval tasks | [fourroom_mini_smoke_test.ipynb](../notebooks/kaggle/test/fourroom_mini_smoke_test.ipynb) |
-| `--` | Push-T 10k pilot check | Push-T (`T4 x2`) | `pusht_hjepa_l2_soca96` (or controls) | `Hanifanrn/pusht-10k`, `2 ep`, `5` eval tasks | [pusht_10k_smoke_test.ipynb](../notebooks/kaggle/test/pusht_10k_smoke_test.ipynb) |
+| `--` | Push-T 10k smoke check | Push-T (`T4 x2`) | `pusht_hjepa_l2_soca96` (or controls) | `Hanifanrn/pusht-10k`, `2 ep`, `5` eval tasks | [pusht_10k_smoke_test.ipynb](../notebooks/kaggle/test/pusht_10k_smoke_test.ipynb) |
+| `--` | Push-T 10k pos-mode pilot (`P0` vs `Run B`) | Push-T (`T4 x2`) | `pusht_hjepa_l2_soca96` (`sr_rope` vs `learned_quadtree`) | `Hanifanrn/pusht-10k`, `5 ep` × 2 arms + `probe_deep` Gate 1/2 | [pusht_10k_pos_mode_pilot.ipynb](../notebooks/kaggle/test/pusht_10k_pos_mode_pilot.ipynb) |
 
 ### B. Main Experiment Plan (Stages 0 → 1 → 2)
 
@@ -96,7 +97,7 @@ flowchart TD
 
 ---
 
-## 4. Notebook Directory Guide (11 Total: 9 Colab + 2 Kaggle Mini Tests)
+## 4. Notebook Directory Guide (12 Total: 9 Colab + 3 Kaggle Mini/Pilot Tests)
 
 | Notebook | Platform | Role | When to Run |
 | :--- | :--- | :--- | :--- |
@@ -110,11 +111,12 @@ flowchart TD
 | [antmaze_train.ipynb](../notebooks/colab/antmaze/antmaze_train.ipynb) | Colab `L4` | Local SSD Visual AntMaze (`64×64`, `P=4`, L1 `proprio`) L4 profiling + training | Stage 2 after Stage 0 & Push-T |
 | [antmaze_eval.ipynb](../notebooks/colab/antmaze/antmaze_eval.ipynb) | Colab `T4` / `L4` | `VAL_ONLY=1` AntMaze 50-task eval, X-ray, split overlays (`EVAL_MODELS × SEEDS`) | After AntMaze training or for `Uniform-256` calibration |
 | [fourroom_mini_smoke_test.ipynb](../notebooks/kaggle/test/fourroom_mini_smoke_test.ipynb) | Kaggle `T4 x2` | Fast `100k`/`250k` FourRoom mini e2e verification | After code changes (**Done: passed on `250k × 4 ep`**) |
-| [pusht_10k_smoke_test.ipynb](../notebooks/kaggle/test/pusht_10k_smoke_test.ipynb) | Kaggle `T4 x2` | Fast `10k` Push-T mini e2e pilot | Optional sanity check before Push-T on Colab L4 |
+| [pusht_10k_smoke_test.ipynb](../notebooks/kaggle/test/pusht_10k_smoke_test.ipynb) | Kaggle `T4 x2` | Fast `10k` Push-T mini e2e smoke test (supports `POS_MODE` & `RUN_DEEP_PROBE`) | Optional sanity check before Push-T on Colab L4 |
+| [pusht_10k_pos_mode_pilot.ipynb](../notebooks/kaggle/test/pusht_10k_pos_mode_pilot.ipynb) | Kaggle `T4 x2` | Matched `P0 (sr_rope)` vs `Run B (learned_quadtree)` `pusht-10k` pilot + automated Gate 1/2 `probe_deep` scorecard | **Run next** before touching Colab `L4` for Push-T |
 
 ---
 
 ## 5. Current Status & Immediate Next Action
 
-- **Completed:** **Stage 0 Complete** on FourRoom (`seed=42`, Colab `L4` `bf16-mixed`, `bs=128`): `socaJEPA-96` **`90.0%`** (`45/50`, `status="N"`, `100%` agent recall, `-52.1%` VRAM) vs. Official `Uniform-256` `86.0%` (`43/50`), `Uniform-64` `94.0%` (`47/50`), and `Random-Split-96` `0.0%` (`0/50`). **Push-T `seed=42` (`pymunk==7.3.0`):** Official `Uniform-256` **`48.0%`** (`24/50`), `socaJEPA-96` **`34.0%`** (`17/50`), and `Uniform-64` **`32.0%`** (`16/50`). `socaJEPA-96` achieves `100%` agent recall and `70.7%–100%` T-block recall with ~52% VRAM savings, but linear block-pose probing trails `Uniform-256` (`block_ori` pre/post `0.071/-1.275` vs. `0.860/0.353`) because `[CLS]` fails to pool `block_ori` (`0.837` in spatial tokens) — see [RESULTS.md](RESULTS.md) §4.3.
-- **Next:** Hold Push-T seeds `43/44` until deciding whether to fix `SocaViT` spatial-to-`[CLS]` pooling on Push-T or proceed to FourRoom (`s43/s44`, `qta88`, `ste_only`, OOD) and Cube / AntMaze (`seed 42`).
+- **Completed:** **Stage 0 Complete** on FourRoom (`seed=42`, Colab `L4` `bf16-mixed`, `bs=128`): `socaJEPA-96` **`90.0%`** (`45/50`, `status="N"`, `100%` agent recall, `-52.1%` VRAM) vs. Official `Uniform-256` `86.0%` (`43/50`), `Uniform-64` `94.0%` (`47/50`), and `Random-Split-96` `0.0%` (`0/50`). **Push-T `seed=42` (`pymunk==7.3.0`):** Official `Uniform-256` **`48.0%`** (`24/50`), `socaJEPA-96` **`34.0%`** (`17/50`), and `Uniform-64` **`32.0%`** (`16/50`); zero-training `probe_deep` isolated `[CLS]`-only pooling over `rope_scale=8.0` SR-RoPE as the `block_ori` bottleneck (`block_coarse_mean = 0.837` / `post = 0.795` / `l2_from_block_coarse_mean = 0.732` vs `cls_post = 0.077`). Implemented `pos_mode="learned_quadtree"` in `SocaViT`, exposed it in all Hydra configs, verified `61/61` unit tests, and created [pusht_10k_pos_mode_pilot.ipynb](../notebooks/kaggle/test/pusht_10k_pos_mode_pilot.ipynb).
+- **Next:** Run [pusht_10k_pos_mode_pilot.ipynb](../notebooks/kaggle/test/pusht_10k_pos_mode_pilot.ipynb) on Kaggle `T4 x2` (`P0: sr_rope` vs `Run B: learned_quadtree`) and check Decision Gates 1 & 2 before running FourRoom checks or full `L4` Push-T (`s42`–`s44`).

@@ -55,9 +55,10 @@ pytest h_jepa/tests/test_socajepa.py -v
   - `notebooks/colab/pusht/` — `pusht_train.ipynb`, `pusht_eval.ipynb`
   - `notebooks/colab/cube/` — `cube_train.ipynb`, `cube_eval.ipynb`
   - `notebooks/colab/antmaze/` — `antmaze_train.ipynb`, `antmaze_eval.ipynb`
-- **Kaggle `T4 x2` (Mini end-to-end smoke tests only):**
+- **Kaggle `T4 x2` (Mini end-to-end smoke tests & fast pilots):**
   - `notebooks/kaggle/test/fourroom_mini_smoke_test.ipynb` *(fast 100k/250k-transition FourRoom mini smoke test)*
-  - `notebooks/kaggle/test/pusht_10k_smoke_test.ipynb` *(fast Push-T 10k pilot via `Hanifanrn/pusht-10k`)*
+  - `notebooks/kaggle/test/pusht_10k_smoke_test.ipynb` *(fast Push-T 10k smoke test via `Hanifanrn/pusht-10k`, supports `POS_MODE` & `RUN_DEEP_PROBE`)*
+  - `notebooks/kaggle/test/pusht_10k_pos_mode_pilot.ipynb` *(matched `P0: sr_rope` vs `Run B: learned_quadtree` Push-T 10k pilot + Gate 1/2 `probe_deep` scorecard)*
 
 ### Notebook Runtime Notes
 

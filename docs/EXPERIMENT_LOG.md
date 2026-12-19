@@ -4,6 +4,33 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-19 — Push-T 10k `socaJEPA-96` (`pos_mode="learned_quadtree"`, `3 ep`, Kaggle `T4 x2`): `xy` Unlocked, `block_ori` Still Missing in `[CLS]`
+
+### Run Configuration & Telemetry
+- **Arm:** `pusht_hjepa_l2_soca96_learned_quadtree_pusht10k_test` (`seed=42`, git `fbc4d47`), trained via `notebooks/kaggle/test/pusht_10k_smoke_test.ipynb` on **`Hanifanrn/pusht-10k`** (`3 × 7,125 = 21,375` steps; `~17.9%` of full 9-ep `119,628`-step budget, cosine LR decayed to `1.86e-10`).
+- **Hardware (`Kaggle T4 x2 DDP`, `16-mixed`, `bs=64×2=128`, `sync_batchnorm=true`):** `10,035–10,250 s/epoch` (`510.65 min` / `8.51h` total training; `4.626 GB` max peak alloc / `5.014 GB` reserved); matched T4 profile (`bs=64`, `fp16`): `4.749 / 5.020 GB`, `417.49 ms/step`, `1.2311` L1 GFLOPs (vs. `Uniform-256`: `9.666 / 9.832 GB`, `610.25 ms`, `3.395` GFLOPs).
+- **Eval (`pymunk==7.3.0`, `torch 2.7.1+cu126`, all 50 fixed Push-T tasks):** `59.45 min` (`eval_time = 3,512.6s`).
+
+### Empirical Results
+1. **50-Task Planning SR & Failure Geometry (`pymunk==7.3.0`):**
+   - **Planning SR:** **`16.0%` (`8/50`)** (`steps_to_success = 76.75`).
+   - **Rotation bins:** `0–10°: 50.0% (2/4)`, `10–30°: 80.0% (4/5)`, `30–60°: 12.5% (1/8)`, `60–180°: 3.03% (1/33)` — steep rotation failure (`pearson r = -0.5298, p = 7.6e-5`, `spearman rho = -0.5293, p = 7.7e-5`, `MW p = 0.000223`; mean success rotation `23.87°` vs. failure `96.98°`; block translation `r = -0.2775, p = 0.051`).
+2. **SADL Health, Gaze Emergence & Split Recall:**
+   - **Health (`512` frames, `xray.json`):** `status = "N"`, `erank(H) = 67.52`, `erank(Z) = 66.50`, `f_H = 0.6923`, `cos_H = 0.3051`, `cos_Z = 0.0101`, `h3_ste_grad_norm = 6.148e-5`. Training val losses decayed smoothly across epochs `0 → 2` (`validate/loss_epoch: 1.352 → 0.983 → 0.923`, `validate/pred_loss_level1_epoch: 0.0608 → 0.0369 → 0.0339`, `validate/gaze_kl_loss_level1_epoch: 0.384 → 0.319 → 0.313`).
+   - **Gaze (`2,514` frames, `deep.json`):** `agent_recall` = **`100.0%` live & goal**; `block_recall` = **`48.4%` exact / `93.5%` r1** eval (`41.9%` / `93.8%` train full top-8; `40.1%` exploit top-6), goal (`512`f `xray.json`): `90.5%` exact / `100.0%` r1 (`gaze_entropy = 1.269 / 1.080`, `top8_mass = 94.7% / 95.5%`).
+3. **Deep Zero-Training Ridge Probes (`2,514` val frames, `frameskip=1`, alpha-swept):**
+   - **`agent_xy`:** `cls_pre = 0.940`, **`cls_post = 0.931`**, **`l2_embed = 0.919`** (vs. 9-ep `sr_rope`: `0.929 / 0.765 / 0.760`; `Uniform-256`: `0.894 / 0.711 / 0.812`). `token_mean_all` (`pre/post/l2`) = `0.940 / 0.939 / 0.927`; `block_coarse_mean` = `0.805 / 0.860 / 0.785`.
+   - **`block_xy`:** `cls_pre = 0.798`, **`cls_post = 0.715`**, **`l2_embed = 0.571`** (huge jump vs. 9-ep `sr_rope` `0.765 / 0.191 / 0.324`, even above `Uniform-256` `0.830 / 0.574 / 0.564`). `block_coarse_mean` = **`0.865`** / `post = 0.815` / `l2 = 0.719`; `token_mean_all` = `0.736 / 0.740 / 0.720`.
+   - **`block_ori` (and circ MAE°):** `cls_pre = 0.053 (46.8°)`, `cls_post = -0.104 (50.6°)`, `l2_embed = -0.166 (55.1°)`; `token_mean_all = -0.116 (52.2°) / post = -0.160 (51.5°) / l2 = -0.138 (50.9°)`; **`block_coarse_mean = 0.523 (24.0°) / post = 0.411 (28.3°) / aligned = 0.262 (35.5°) / l2 = 0.341 (32.0°)`**; `block_fine_mean = 0.172 (37.0°) / post = 0.118 (40.7°)`.
+   - **Final-4 `[CLS]` Attention (`layers 8..11`, `r=0.25`):** `self = 0.0519`, `agent = 0.2621`, **`block = 0.3264`**, `background = 0.4459`, `overlap = 0.0864`, `coarse = 0.7986`, `fine = 0.1495`.
+
+### Key Takeaways & Next Options
+- **Removing SR-RoPE solved `[CLS]`/`L2` `xy` readout:** In just `21.4k` steps, `learned_quadtree` raised `cls_post` `block_xy` from `0.191 → 0.715` and `agent_xy` from `0.765 → 0.931`, beating both 9-ep `sr_rope` and official `Uniform-256`.
+- **`block_ori` remains unresolved in `[CLS]` (`0.053` vs `0.523` in `block_coarse_mean`):** Part of the low overall `block_ori` (`token_mean_all = -0.116`, `erank(H) = 67.5`, `block_recall_exact = 48.4%`) reflects the short `21.4k`-step budget (`Uniform-64` Epoch 1 at `13.3k` steps similarly had `cls_pre = 0.011`, `l2_from_token_mean_all = -0.211`, before emerging at epochs 3–5). However, `[CLS]` still dropped `block_ori` from `0.523` (`block_coarse_mean`) to `0.053` despite placing `32.6%` attention on the block, and `block_coarse_mean` (`0.523`) also trailed `Uniform-64` Epoch 1 (`0.606`).
+- **Next options before Colab `L4`:** (a) Run a matched `3`-ep `pusht-10k` `POS_MODE="sr_rope"` control (`NUM_EVAL=0`, ~8.5h) to isolate step-budget effects from `learned_quadtree` vs. `sr_rope`; **or** (b) prototype a post-norm RoPE-free spatial readout (`attn_pool` starting from `MeanPool`, keeping `SR-RoPE`'s `0.837` spatial geometry).
+
+---
+
 ## 2026-12-18 — `pos_mode = "learned_quadtree"` in `SocaViT` & Kaggle `pusht-10k` Pilot Prep
 
 ### Design Choice & Implementation

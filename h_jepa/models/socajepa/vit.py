@@ -96,10 +96,78 @@ class SocaBlock(nn.Module):
         return x
 
 
+class SocaAttnPoolReadout(nn.Module):
+    """RoPE-free multi-head cross-attention readout over final normalized spatial tokens.
+
+    ``query`` is strictly zero-initialized so step-0 attention weights are uniform
+    (exact ``MeanPool`` over projected values) and sharpen onto salient entities
+    during training while keeping SR-RoPE strictly spatial-to-spatial inside blocks.
+    """
+
+    def __init__(
+        self,
+        embed_dim: int,
+        heads: int = 6,
+        mlp_ratio: float = 2.0,
+        drop: float = 0.0,
+    ):
+        super().__init__()
+        if embed_dim % heads != 0:
+            raise ValueError(f"embed_dim={embed_dim} must be divisible by heads={heads}")
+        self.embed_dim = int(embed_dim)
+        self.heads = int(heads)
+        self.head_dim = self.embed_dim // self.heads
+
+        # Strictly zero-initialized query => uniform 1/N attention weights at step 0.
+        self.query = nn.Parameter(torch.zeros(1, 1, self.embed_dim))
+        # Fused KV projection guarantees kv.weight.grad is non-zero on step 0 in DDP.
+        self.kv = nn.Linear(self.embed_dim, self.embed_dim * 2)
+        self.proj = nn.Linear(self.embed_dim, self.embed_dim)
+        self.proj_drop = nn.Dropout(drop)
+
+        self.norm_mlp = nn.LayerNorm(self.embed_dim, eps=1e-6)
+        mlp_dim = int(self.embed_dim * mlp_ratio)
+        self.mlp = nn.Sequential(
+            nn.Linear(self.embed_dim, mlp_dim),
+            nn.GELU(),
+            nn.Dropout(drop),
+            nn.Linear(mlp_dim, self.embed_dim),
+            nn.Dropout(drop),
+        )
+        self.norm_out = nn.LayerNorm(self.embed_dim, eps=1e-6)
+
+    def compute_attn_weights(self, spatial: Tensor) -> Tensor:
+        """Return head-averaged post-softmax attention weights ``(B, N_spatial)`` in float32."""
+        B, N, _ = spatial.shape
+        kv = self.kv(spatial).reshape(B, N, 2, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        k, _ = kv.unbind(0)
+        q = self.query.expand(B, -1, -1).reshape(B, 1, self.heads, self.head_dim).transpose(1, 2)
+        logits = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (self.head_dim ** -0.5)
+        return torch.softmax(logits, dim=-1)[:, :, 0, :].mean(dim=1)
+
+    def forward(self, spatial: Tensor) -> Tensor:
+        """Pool ``spatial`` ``(B, N_spatial, D)`` -> ``(B, 1, D)`` with zero RoPE."""
+        B, N, D = spatial.shape
+        kv = self.kv(spatial).reshape(B, N, 2, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        k, v = kv.unbind(0)
+        q = (
+            self.query.expand(B, -1, -1)
+            .to(dtype=spatial.dtype)
+            .reshape(B, 1, self.heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        out = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+        out = out.transpose(1, 2).reshape(B, 1, D)
+        h = self.proj_drop(self.proj(out))
+        h = h + self.mlp(self.norm_mlp(h))
+        return self.norm_out(h)
+
+
 class SocaViT(nn.Module):
     """Stateless Level-1 Vision Transformer backed by QuadTreeTokenizer + SR-RoPE or learned QuadTree pos."""
 
     VALID_POS_MODES = ("sr_rope", "learned_quadtree")
+    VALID_READOUT_MODES = ("cls", "attn_pool")
 
     def __init__(
         self,
@@ -122,6 +190,9 @@ class SocaViT(nn.Module):
         attn_drop_rate: float = 0.0,
         gradient_checkpointing: bool = False,
         pos_mode: str = "sr_rope",
+        readout_mode: str = "cls",
+        readout_heads: int | None = None,
+        readout_mlp_ratio: float = 2.0,
     ):
         super().__init__()
         size = str(size).lower()
@@ -130,6 +201,9 @@ class SocaViT(nn.Module):
         pos_mode = str(pos_mode).lower()
         if pos_mode not in self.VALID_POS_MODES:
             raise ValueError(f"Invalid pos_mode '{pos_mode}', choose from {self.VALID_POS_MODES}")
+        readout_mode = str(readout_mode).lower()
+        if readout_mode not in self.VALID_READOUT_MODES:
+            raise ValueError(f"Invalid readout_mode '{readout_mode}', choose from {self.VALID_READOUT_MODES}")
 
         spec = SOCA_VIT_CONFIGS[size]
         embed_dim = spec["embed_dim"]
@@ -143,6 +217,7 @@ class SocaViT(nn.Module):
         self.rope_scale = float(rope_scale)
         self.gradient_checkpointing = bool(gradient_checkpointing)
         self.pos_mode = pos_mode
+        self.readout_mode = readout_mode
         self.config = SimpleNamespace(
             hidden_size=embed_dim,
             num_hidden_layers=depth,
@@ -152,6 +227,7 @@ class SocaViT(nn.Module):
             mode=str(mode).lower(),
             scout_dim=int(scout_dim),
             pos_mode=self.pos_mode,
+            readout_mode=self.readout_mode,
         )
 
         self.tokenizer = QuadTreeTokenizer(
@@ -168,7 +244,19 @@ class SocaViT(nn.Module):
             ste_enabled=ste_enabled,
         )
 
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        if self.readout_mode == "cls":
+            self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+            self.attn_pool = None
+        else:
+            self.cls_token = None
+            pool_heads = int(readout_heads) if readout_heads is not None else (heads * 2)
+            self.attn_pool = SocaAttnPoolReadout(
+                embed_dim=embed_dim,
+                heads=pool_heads,
+                mlp_ratio=readout_mlp_ratio,
+                drop=drop_rate,
+            )
+
         if self.pos_mode == "sr_rope":
             self.geom_pos_mlp = GeomPosMLP(embed_dim=embed_dim, hidden_dim=geom_hidden_dim)
             self.register_buffer(
@@ -183,7 +271,7 @@ class SocaViT(nn.Module):
         else:
             self.geom_pos_mlp = None
             self.rope_periods = None
-            self.cls_pos = nn.Parameter(torch.zeros(1, 1, embed_dim))
+            self.cls_pos = nn.Parameter(torch.zeros(1, 1, embed_dim)) if self.readout_mode == "cls" else None
             self.coarse_pos = nn.Parameter(torch.zeros(1, self.tokenizer.num_coarse, embed_dim))
             if self.tokenizer.mode != "uniform_64":
                 # Child offsets follow QuadTreeTokenizer row-major order: TL, TR, BL, BR.
@@ -211,9 +299,11 @@ class SocaViT(nn.Module):
         self._init_weights()
 
     def _init_weights(self) -> None:
-        nn.init.trunc_normal_(self.cls_token, std=0.02)
+        if getattr(self, "cls_token", None) is not None:
+            nn.init.trunc_normal_(self.cls_token, std=0.02)
         if getattr(self, "pos_mode", "sr_rope") == "learned_quadtree":
-            nn.init.trunc_normal_(self.cls_pos, std=0.02)
+            if self.cls_pos is not None:
+                nn.init.trunc_normal_(self.cls_pos, std=0.02)
             nn.init.trunc_normal_(self.coarse_pos, std=0.02)
             if self.quadrant_pos is not None:
                 nn.init.trunc_normal_(self.quadrant_pos, std=0.02)
@@ -233,14 +323,17 @@ class SocaViT(nn.Module):
     def num_tokens(self) -> int:
         return 1 + self.tokenizer.num_spatial_tokens
 
-    def _add_learned_quadtree_pos(self, tok) -> tuple[Tensor, Tensor]:
+    def _add_learned_quadtree_pos(self, tok) -> tuple[Tensor | None, Tensor]:
         """Apply factorized additive positional + scale embeddings for QuadTree tokens."""
         B, _, D = tok.tokens.shape
         num_coarse = self.tokenizer.num_coarse
         dtype = tok.tokens.dtype
         device = tok.tokens.device
 
-        cls = (self.cls_token + self.cls_pos).expand(B, -1, -1).to(dtype=dtype)
+        if self.cls_token is not None:
+            cls: Tensor | None = (self.cls_token + self.cls_pos).expand(B, -1, -1).to(dtype=dtype)
+        else:
+            cls = None
         coarse_pe = self.coarse_pos + self.scale_embed[0].view(1, 1, D)
 
         if self.tokenizer.mode == "uniform_64":
@@ -278,12 +371,17 @@ class SocaViT(nn.Module):
         tok = self.tokenizer(pixel_values)
         B = tok.tokens.size(0)
         pos_mode = getattr(self, "pos_mode", "sr_rope")
+        readout_mode = getattr(self, "readout_mode", "cls")
 
         if pos_mode == "sr_rope":
             # Inject zero-init FP32 geometry residual into spatial tokens before Block 1.
             geom_emb = self.geom_pos_mlp(tok.geom).to(dtype=tok.tokens.dtype)
             spatial = tok.tokens + geom_emb
-            cls = self.cls_token.expand(B, -1, -1).to(dtype=spatial.dtype)
+            cls = (
+                self.cls_token.expand(B, -1, -1).to(dtype=spatial.dtype)
+                if readout_mode == "cls"
+                else None
+            )
             rope: RoPE | None = compute_2d_rope(
                 positions=tok.geom[..., :2],
                 periods=self.rope_periods,
@@ -295,7 +393,14 @@ class SocaViT(nn.Module):
         else:
             raise ValueError(f"Unsupported pos_mode '{pos_mode}', choose from {self.VALID_POS_MODES}")
 
-        x = torch.cat([cls, spatial], dim=1)  # (B, 1 + N_spatial, D)
+        if readout_mode == "cls":
+            x = torch.cat([cls, spatial], dim=1)  # (B, 1 + N_spatial, D)
+        elif readout_mode == "attn_pool":
+            x = spatial  # (B, N_spatial, D): pure spatial self-attention inside blocks
+        else:
+            raise ValueError(
+                f"Unsupported readout_mode '{readout_mode}', choose from {self.VALID_READOUT_MODES}"
+            )
 
         if self.gradient_checkpointing and self.training:
             for blk in self.blocks:
@@ -305,6 +410,10 @@ class SocaViT(nn.Module):
                 x = blk(x, rope)
 
         x = self.norm(x)
+        if readout_mode == "attn_pool":
+            pooled = self.attn_pool(x)  # (B, 1, D)
+            x = torch.cat([pooled, x], dim=1)  # (B, 1 + N_spatial, D)
+
         return SocaEncoderOutput(
             last_hidden_state=x,
             scout_feats=tok.scout_feats,

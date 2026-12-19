@@ -361,8 +361,17 @@ def _capture_cls_attention(
     l1 = wm.get_level(1)
     base, kind = _find_base_encoder(wm)
     layers = _find_attention_layers(base, kind)
-    last_layers = list(layers[-min(4, len(layers)):])
-    layer_indices = list(range(len(layers) - len(last_layers), len(layers)))
+    is_attn_pool = (
+        kind == "socavit"
+        and getattr(base, "readout_mode", "cls") == "attn_pool"
+        and getattr(base, "attn_pool", None) is not None
+    )
+    if is_attn_pool:
+        layer_indices = [len(layers)]
+        last_layers = []
+    else:
+        last_layers = list(layers[-min(4, len(layers)):])
+        layer_indices = list(range(len(layers) - len(last_layers), len(layers)))
 
     pixels = dataset["pixels"]
     targets = dataset.get("targets", {})
@@ -478,8 +487,24 @@ def _capture_cls_attention(
                 _accumulate(layer_idx, weights)
         return hook
 
+    def _attn_pool_hook(layer_idx: int):
+        def hook(module, args):
+            spatial_in = args[0]
+            with torch.no_grad():
+                w_spatial = module.compute_attn_weights(spatial_in)
+                zeros = torch.zeros(
+                    (w_spatial.shape[0], 1),
+                    device=w_spatial.device,
+                    dtype=w_spatial.dtype,
+                )
+                _accumulate(layer_idx, torch.cat([zeros, w_spatial], dim=1))
+        return hook
+
     handles = []
-    if kind == "socavit":
+    if is_attn_pool:
+        handles.append(base.tokenizer.register_forward_hook(_tok_hook))
+        handles.append(base.attn_pool.register_forward_pre_hook(_attn_pool_hook(layer_indices[0])))
+    elif kind == "socavit":
         handles.append(base.tokenizer.register_forward_hook(_tok_hook))
         for idx, block in zip(layer_indices, last_layers):
             handles.append(block.register_forward_pre_hook(_soca_hook(idx)))

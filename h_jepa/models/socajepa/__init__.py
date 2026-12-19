@@ -17,7 +17,14 @@ from .rope import (
     make_rope_periods,
 )
 from .tokenizer import GazeHead, QuadTreeTokenizer, TinyCoarseScout, TokenizerOutput
-from .vit import SOCA_VIT_CONFIGS, SocaAttention, SocaBlock, SocaEncoderOutput, SocaViT
+from .vit import (
+    SOCA_VIT_CONFIGS,
+    SocaAttention,
+    SocaAttnPoolReadout,
+    SocaBlock,
+    SocaEncoderOutput,
+    SocaViT,
+)
 
 __all__ = [
     "CoarseAttentionIDM",
@@ -27,6 +34,7 @@ __all__ = [
     "RoPE",
     "SOCA_VIT_CONFIGS",
     "SocaAttention",
+    "SocaAttnPoolReadout",
     "SocaBlock",
     "SocaEncoderOutput",
     "SocaViT",

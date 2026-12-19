@@ -12,6 +12,7 @@ level1:
     mode: random_split
     num_splits: 8
     pos_mode: sr_rope
+    readout_mode: cls
     rope_base: 100.0
     rope_scale: 8.0
     gradient_checkpointing: false

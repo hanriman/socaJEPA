@@ -4,6 +4,21 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-19 — `readout_mode = "attn_pool"` (`SR-RoPE` + RoPE-Free Spatial Readout) Implemented & Parallel Kaggle Notebooks Ready
+
+### Design Choice & Implementation
+1. **`SocaAttnPoolReadout` & `readout_mode` (`h_jepa/models/socajepa/vit.py`, `__init__.py`):**
+   - Added `readout_mode: str = "cls"` (`"cls"` default | `"attn_pool"`), `readout_heads: int | None = None` (`heads * 2 = 6` for ViT-Tiny), and `readout_mlp_ratio: float = 2.0` to `SocaViT` (with `getattr(self, "readout_mode", "cls")` backward compatibility for legacy checkpoints).
+   - Under `readout_mode="attn_pool"`, `cls_token` (and `cls_pos` under `learned_quadtree`) is removed (`None`), so the 12 SR-RoPE blocks process pure spatial tokens `(B, N_spatial, D)` with translation-equivariant `R(p_j - p_i)`.
+   - After `self.norm`, `SocaAttnPoolReadout` applies a RoPE-free multi-head cross-attention readout with a strictly zero-initialized `query` (exact `MeanPool` over projected `V` at step `0`; fused `kv` linear guarantees non-zero `kv.weight.grad` on step `0` in DDP; no raw `mean` skip so distractors can be zeroed out), residual `MLP`, and `norm_out`, concatenated at index `0` to preserve `(B, 1 + N_spatial, D)`.
+2. **Configs & Diagnostic Tooling:**
+   - Exposed `readout_mode: cls` across all 8 base `socajepa` Hydra train YAMLs (inherited by `qta88`, `ste_only`, `idm_only`), enabling `level1.encoder.readout_mode=attn_pool`.
+   - Updated `h_jepa/scripts/probe_deep.py` `_capture_cls_attention` to hook `base.attn_pool` (`layers = [12]`, `cls_self = 0.0`, `spatial_total = 1.0`) when `readout_mode == "attn_pool"`, avoiding shape mismatches when no `[CLS]` token enters `self.blocks`.
+3. **Parallel Kaggle `T4 x2` Notebooks:**
+   - Updated `notebooks/kaggle/test/pusht_10k_smoke_test.ipynb` (default `POS_MODE="sr_rope"`, `READOUT_MODE="attn_pool"`, `MAX_EPOCHS=3`, `NUM_EVAL=50`, `RESUME_EVERY_N_STEPS=0`, non-colliding `_ARCH_SUFFIX`, expanded `probe_deep` summary) and `notebooks/kaggle/test/fourroom_mini_smoke_test.ipynb` (default `POS_MODE="sr_rope"`, `READOUT_MODE="attn_pool"`, same `_ARCH_SUFFIX`) so Push-T 10k and FourRoom Mini can run in parallel.
+
+---
+
 ## 2026-12-19 — Push-T 10k `socaJEPA-96` (`pos_mode="learned_quadtree"`, `3 ep`, Kaggle `T4 x2`): `xy` Unlocked, `block_ori` Still Missing in `[CLS]`
 
 ### Run Configuration & Telemetry

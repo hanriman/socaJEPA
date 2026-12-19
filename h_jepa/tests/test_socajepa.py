@@ -23,6 +23,7 @@ from models.socajepa import (
     CoarseAttentionIDM,
     GeomPosMLP,
     QuadTreeTokenizer,
+    SocaAttnPoolReadout,
     SocaViT,
     apply_2d_rope,
     build_quadtree_grid_geometry,
@@ -1803,3 +1804,239 @@ def test_learned_quadtree_grad_ckpt_hjepa_e2e_and_cls_attn():
     attn = probe_deep._capture_cls_attention(wm, dataset, env="pusht", batch_size=2, device=torch.device("cpu"), radius=0.25)
     assert attn["layers"] == [8, 9, 10, 11]
     assert abs(attn["mean_final4"]["coarse"] + attn["mean_final4"]["fine"] - attn["mean_final4"]["spatial_total"]) < 1e-4
+
+
+def test_readout_mode_cls_bit_for_bit_and_legacy_compat():
+    """Default SocaViT and explicit readout_mode='cls' must match bit-for-bit, including legacy ckpts."""
+    torch.manual_seed(321)
+    m_default = SocaViT(size="tiny", image_size=64, patch_size=4, mode="quadtree_b", num_rand_splits=0)
+    torch.manual_seed(321)
+    m_explicit = SocaViT(
+        size="tiny",
+        image_size=64,
+        patch_size=4,
+        mode="quadtree_b",
+        num_rand_splits=0,
+        readout_mode="cls",
+    )
+
+    sd_def = m_default.state_dict()
+    sd_exp = m_explicit.state_dict()
+    assert list(sd_def.keys()) == list(sd_exp.keys())
+    for k in sd_def:
+        assert torch.equal(sd_def[k], sd_exp[k]), k
+    assert m_default.attn_pool is None and m_explicit.attn_pool is None
+
+    x = torch.randn(2, 3, 64, 64)
+    m_default.eval()
+    m_explicit.eval()
+    assert torch.equal(m_default(x).last_hidden_state, m_explicit(x).last_hidden_state)
+
+    m_default.train()
+    m_explicit.train()
+    m_default(x).last_hidden_state.pow(2).mean().backward()
+    m_explicit(x).last_hidden_state.pow(2).mean().backward()
+    for (n1, p1), (n2, p2) in zip(m_default.named_parameters(), m_explicit.named_parameters()):
+        assert n1 == n2
+        if p1.grad is not None or p2.grad is not None:
+            assert p1.grad is not None and p2.grad is not None
+            assert torch.equal(p1.grad, p2.grad), n1
+
+    delattr(m_explicit, "readout_mode")
+    m_default.eval()
+    m_explicit.eval()
+    assert torch.equal(m_default(x).last_hidden_state, m_explicit(x).last_hidden_state)
+
+
+@pytest.mark.parametrize(
+    "mode,expected_tokens",
+    [
+        ("quadtree_b", 97),
+        ("quadtree_a", 89),
+        ("random_split", 97),
+        ("uniform_64", 65),
+    ],
+)
+def test_attn_pool_step0_meanpool_modes_and_ddp_safety(mode, expected_tokens):
+    """attn_pool starts as exact MeanPool, strips [CLS] from blocks, and is DDP-safe across modes."""
+    torch.manual_seed(11)
+    pool = SocaAttnPoolReadout(embed_dim=192, heads=6)
+    spatial_sample = torch.randn(2, expected_tokens - 1, 192)
+    w = pool.compute_attn_weights(spatial_sample)
+    expected_w = torch.full_like(w, 1.0 / (expected_tokens - 1))
+    assert torch.allclose(w, expected_w, atol=1e-6)
+
+    # Confirm SDPA output before proj equals exact mean(V) at step 0.
+    captured_proj_in = {}
+    hook = pool.proj.register_forward_pre_hook(lambda _mod, args: captured_proj_in.setdefault("x", args[0].detach()))
+    try:
+        pool(spatial_sample)
+    finally:
+        hook.remove()
+    v_all = pool.kv(spatial_sample)[:, :, 192:]
+    assert torch.allclose(captured_proj_in["x"].squeeze(1), v_all.mean(dim=1), atol=1e-5)
+
+    # Shapes & pure-spatial block input at both resolutions.
+    for img_size, patch_size in [(224, 14), (64, 4)]:
+        m = SocaViT(size="tiny", image_size=img_size, patch_size=patch_size, mode=mode, readout_mode="attn_pool")
+        assert m.cls_token is None and m.attn_pool is not None
+        assert m.attn_pool.heads == 6
+        seen_len = {}
+
+        def _capture_len(_mod, args):
+            seen_len["n"] = args[0].size(1)
+
+        h_blk = m.blocks[0].register_forward_pre_hook(_capture_len)
+        try:
+            out_s = m(torch.randn(2, 3, img_size, img_size))
+        finally:
+            h_blk.remove()
+        assert seen_len["n"] == expected_tokens - 1
+        assert out_s.last_hidden_state.shape == (2, expected_tokens, 192)
+
+    # Step-0 backward pass: zero unused params + query grad > 0 + H3 STE grads.
+    torch.manual_seed(7)
+    m_tr = SocaViT(
+        size="tiny",
+        image_size=64,
+        patch_size=4,
+        mode=mode,
+        num_splits=8,
+        num_rand_splits=2 if mode != "uniform_64" else 0,
+        ste_enabled=True,
+        readout_mode="attn_pool",
+    )
+    m_tr.train()
+    x = torch.randn(2, 3, 64, 64)
+    out = m_tr(x)
+    out.last_hidden_state[:, 0].pow(2).mean().backward()
+    for name, p in m_tr.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None, f"Unused parameter in DDP under attn_pool mode={mode}: {name}"
+            assert torch.isfinite(p.grad).all(), f"Non-finite gradient in {name}"
+    assert m_tr.attn_pool.query.grad.norm().item() > 0.0
+    if mode in ("quadtree_b", "quadtree_a"):
+        gaze_g = sum(p.grad.pow(2).sum() for p in m_tr.tokenizer.gaze_head.parameters() if p.grad is not None).sqrt()
+        scout_g = sum(p.grad.pow(2).sum() for p in m_tr.tokenizer.scout.parameters() if p.grad is not None).sqrt()
+        assert gaze_g.item() > 0.0 and scout_g.item() > 0.0
+
+    # Step 1: once query becomes non-zero, BOTH K and V halves of kv.weight receive non-zero grads.
+    with torch.no_grad():
+        m_tr.attn_pool.query.data -= 0.05 * m_tr.attn_pool.query.grad
+    m_tr.zero_grad(set_to_none=True)
+    m_tr(x).last_hidden_state[:, 0].pow(2).mean().backward()
+    assert m_tr.attn_pool.kv.weight.grad[:192].norm().item() > 0.0
+    assert m_tr.attn_pool.kv.weight.grad[192:].norm().item() > 0.0
+
+    # Orthogonality: learned_quadtree + attn_pool has no cls_token / cls_pos and zero unused params.
+    if mode == "quadtree_b":
+        m_ortho = SocaViT(
+            size="tiny",
+            image_size=64,
+            patch_size=4,
+            mode=mode,
+            pos_mode="learned_quadtree",
+            readout_mode="attn_pool",
+        )
+        assert m_ortho.cls_token is None and m_ortho.cls_pos is None and m_ortho.attn_pool is not None
+        m_ortho.train()
+        m_ortho(x).last_hidden_state[:, 0].pow(2).mean().backward()
+        for name, p in m_ortho.named_parameters():
+            if p.requires_grad:
+                assert p.grad is not None and torch.isfinite(p.grad).all(), name
+
+
+def test_attn_pool_grad_ckpt_hjepa_e2e_and_probe_deep():
+    """Verify grad checkpointing, H-JEPA E2E backward, H3 STE check, and probe_deep hooks for attn_pool."""
+    from scripts import probe_deep, probe_latents
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 3, 64, 64)
+    m1 = SocaViT(
+        size="tiny",
+        image_size=64,
+        patch_size=4,
+        mode="quadtree_b",
+        num_rand_splits=0,
+        gradient_checkpointing=False,
+        readout_mode="attn_pool",
+    )
+    m2 = SocaViT(
+        size="tiny",
+        image_size=64,
+        patch_size=4,
+        mode="quadtree_b",
+        num_rand_splits=0,
+        gradient_checkpointing=True,
+        readout_mode="attn_pool",
+    )
+    m2.load_state_dict(m1.state_dict())
+    o1, o2 = m1(x), m2(x)
+    assert torch.allclose(o1.last_hidden_state, o2.last_hidden_state, atol=1e-5)
+    o1.last_hidden_state[:, 0].pow(2).mean().backward()
+    o2.last_hidden_state[:, 0].pow(2).mean().backward()
+    for p1, p2 in zip(m1.parameters(), m2.parameters()):
+        if p1.grad is not None:
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5)
+
+    _register_eval_resolver()
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(
+            config_name="pusht_hjepa_l2_soca96",
+            overrides=["level1.encoder.readout_mode=attn_pool", "img_size=64", "patch_size=4"],
+        )
+    wm, losses = create_world_model(cfg)
+    soca = wm.get_level(1).encoder.encoder
+    assert soca.readout_mode == "attn_pool" and soca.pos_mode == "sr_rope"
+
+    wm_params, soca_gaze_params = split_level1_soca_gaze_params(wm.get_level(1))
+    wm_ids = {id(p) for p in wm_params}
+    gaze_ids = {id(p) for p in soca_gaze_params}
+    for p in soca.attn_pool.parameters():
+        assert id(p) in wm_ids and id(p) not in gaze_ids
+
+    logged = {}
+    mod = SimpleNamespace(model=wm, global_step=0, log_dict=lambda d, **kw: logged.update(d), **losses)
+    batch = {
+        "pixels_level1": torch.randn(2, 7, 3, 64, 64),
+        "action_level1": torch.randn(2, 7, 10),
+    }
+    out = hjepa_forward(mod, batch, "train", cfg, normalize_batch=lambda b: None)
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+    for name, p in soca.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+    for name, p in wm.get_level(1).coarse_idm.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+
+    h3_norm = probe_latents.check_h3_ste_grad(wm, 64, torch.device("cpu"))
+    assert h3_norm is not None and h3_norm > 0.0
+
+    # probe_deep feature capture + --cls-attn hook must run cleanly with attn_pool.
+    wm.eval()
+    xs = torch.randint(0, 255, (4, 64, 64, 3), dtype=torch.uint8).numpy()
+    dataset = {
+        "pixels": xs,
+        "groups": __import__("numpy").array([0, 0, 1, 1], dtype="int64"),
+        "targets": {
+            "agent_xy": __import__("numpy").tile(__import__("numpy").array([[256.0, 256.0]], dtype="float32"), (4, 1)),
+            "block_xy": __import__("numpy").tile(__import__("numpy").array([[256.0, 256.0]], dtype="float32"), (4, 1)),
+        },
+    }
+    feats, meta = probe_deep._capture_features(
+        wm, dataset, env="pusht", batch_size=2, block_radius=0.25, device=torch.device("cpu")
+    )
+    assert meta["num_spatial_tokens"] == 96
+    for key in ("cls_pre", "cls_post", "token_mean_all", "block_coarse_mean", "l2_embed"):
+        assert key in feats and feats[key].shape == (4, 192)
+
+    attn = probe_deep._capture_cls_attention(
+        wm, dataset, env="pusht", batch_size=2, device=torch.device("cpu"), radius=0.25
+    )
+    assert attn["layers"] == [12]
+    assert attn["mean_final4"]["cls_self"] == 0.0
+    assert abs(attn["mean_final4"]["spatial_total"] - 1.0) < 1e-4
+    assert abs(attn["mean_final4"]["coarse"] + attn["mean_final4"]["fine"] - 1.0) < 1e-4

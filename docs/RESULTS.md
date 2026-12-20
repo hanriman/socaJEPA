@@ -68,6 +68,21 @@ Compiled empirical results across all Research Questions (**RQ1–RQ4**) and Sta
 
 *‡ Push-T seed-42 paired comparisons on the same 50 tasks: all pairwise differences are statistically indistinguishable (exact McNemar: `Uniform-256` vs `socaJEPA-96` `p = 0.607`; `Uniform-256` vs `Uniform-64` `p = 0.267`; `socaJEPA-96` vs `Uniform-64` `p = 0.754`).*
 
+### 3.3 Kaggle `T4 x2` Pilot Runs (`Seed 42`, `16-mixed`, `bs=64/GPU`) — *Preliminary, Not in Main 19-Run Table*
+
+All rows use `Kaggle T4 x2 DDP` (`seed=42`, `16-mixed`, `bs=64×2=128`, `sync_batchnorm=true`) and evaluate with `pymunk==7.3.0`. Push-T 10k pilots train on `Hanifanrn/pusht-10k` (`7,125` steps/ep); the FourRoom mini uses `1M` transitions and `5` epochs. None of these rows belong to the main 50-task benchmark table (§2).
+
+| Run | Pos / Readout | Epochs × Steps | Epoch Time (s) | Train Median Step (ms) | Max Peak Alloc / Res (GB) | Eval Tasks | Planning SR | Eval Time (s) | Solver Compute (s) | Mean Steps-to-Success *(Success Only)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **FourRoom Mini `socaJEPA-96`** | `learned_quadtree` / `cls` | `5 × 7,150` (`35,750`) | `5,062.6–5,135.7` | `598.6–605.3` | `4.666 / 5.002` | `50` | **`80.0%` (`40/50`)** | `4,760.4` (`79.3m`) | `4,629.1` *(`2,050` calls; L1: `1,027.1`, L2: `3,602.0`)* | `168.93` |
+| **FourRoom Mini `socaJEPA-96`** | `sr_rope` / `attn_pool` | `5 × 7,150` (`35,750`) | `5,361.8–5,467.8` | `713.4–724.5` | `5.032 / 5.318` | `50` | **`92.0%` (`46/50`)** | `4,161.8` (`69.4m`) | `4,033.1` *(`2,050` calls; L1: `947.0`, L2: `3,086.1`)* | `168.30` |
+| **Push-T 10k `socaJEPA-96`** *(RoPE control)* | `sr_rope` / `cls` | `3 × 7,125` (`21,375`) | `10,062.0–10,229.1` | `1,060.9–1,270.0` | `4.981 / 5.344` | `5`† | `20.0%` (`1/5`)† | `311.9` | `305.3` *(`85` calls; L1: `57.2`, L2: `248.2`)* | `74.0` (`1` success) |
+| **Push-T 10k `socaJEPA-96`** | `learned_quadtree` / `cls` | `3 × 7,125` (`21,375`) | `10,035.3–10,249.9` | `645.4–1,239.4` | `4.626 / 5.014` | `50` | **`16.0%` (`8/50`)** | `3,512.6` (`59.45m`) | `3,460.1` *(`850` calls; L1: `624.5`, L2: `2,835.6`)* | `76.75` |
+| **Push-T 10k `socaJEPA-96`** | `sr_rope` / `attn_pool` | `3 × 7,125` (`21,375`) | `10,288.7–10,376.2` | `744.4–755.6` | `4.992 / 5.346` | `50` | `8.0%` (`4/50`) | `3,417.1` (`56.95m`) | `3,357.9` *(`850` calls; L1: `660.0`, L2: `2,697.8`)* | `75.75` |
+| **Push-T 10k `Uniform-64`** | `learned_quadtree` / `cls` | `3 × 7,125` (`21,375`) | `9,658.6–9,909.3` | `1,193.0–1,249.1` | `3.434 / 3.658` | `5`† | `0.0%` (`0/5`)† | `352.2` | `346.7` *(`85` calls; L1: `69.5`, L2: `277.2`)* | `—` |
+
+*† 5-task smoke evals cover only tasks `0–4` and are not meaningful planning-SR measurements. The `socaJEPA-96` (`sr_rope`, `/cls`) row is the 3-epoch RoPE control (verified from its `config.yaml` / hydra overrides), not `learned_quadtree`. The FourRoom mini `80.0%` (`learned_quadtree + cls`) is not comparable to Stage-0 `socaJEPA-96` (`90.0%`, L4, `bf16-mixed`, `7 ep`, `sr_rope + cls`); budget, precision, and pos-mode all differ. The FourRoom mini `92.0%` (`sr_rope + attn_pool`) shares the earlier mini's `T4 x2` hardware/precision/budget/data but differs in **both** `pos_mode` and readout (`40/50` vs `46/50`: exact McNemar `p = 0.146`, `b=3, c=9`), and remains non-comparable to Stage-0 L4 `90.0%` (platform/precision/epoch and readout differ). Push-T 10k `sr_rope + attn_pool` (`8.0%`, `4/50`) vs. `learned_quadtree + cls` (`16.0%`, `8/50`) exact McNemar `p = 0.289` (`b=6, c=2`); no 50-task `sr_rope + cls` 3-ep control exists yet (only 5-task smoke `1/5`). T4 profile (`fp16 bs=64`): FourRoom mini `socaJEPA-96` `397.46 ms`, `4.666 / 4.936 GB`, `16.831M` params; Push-T `socaJEPA-96` `417.49 ms`, `4.749 / 5.020 GB`, `23.577M` params (both `1.2311` L1 GFLOPs); profile configs are base models and do not include `pos_mode`/`readout_mode` overrides.*
+
 ---
 
 ## 4. Representation Health, Probing & Gaze Emergence (`RQ2`)
@@ -83,9 +98,15 @@ Compiled empirical results across all Research Questions (**RQ1–RQ4**) and Sta
 | **FourRoom `Uniform-64` (`s42`, L4, 7 ep)** | `3,240` | `"O"` | `57.33` / `94.09` | `0.4870` | `0.5127` / `0.0048` | `0.9972` / `0.9862` | `-0.2294` / `-0.5760` |
 | **FourRoom `Random-Split-96` (`s42`, L4, 7 ep)** | `3,240` | `"N"` | `85.67` / `122.53` | `0.9288` | `0.0719` / `0.0145` | `-0.1492` / `-0.1455` | `-0.1321` / `-0.1323` |
 | *FourRoom Mini Smoke (`s42`, T4 x2, 250k, 3 ep)* | `2,430` | `"O"` | `30.87` / `47.56` | `0.0256` | `0.9746` / `0.0172` | `0.9711` / `0.9843` | `-0.9239` / `-0.9063` |
+| *FourRoom Mini `socaJEPA-96+learned_quadtree` (`s42`, T4 x2, 5 ep, 1M)* | `2,430` | `"O"` | `55.96` / `82.42` | `0.1295` | `0.8707` / `0.0058` | `0.9883` / `0.9842` | `-0.7885` / `-1.0466` |
+| *FourRoom Mini `socaJEPA-96` (`sr_rope+attn_pool`, `s42`, T4 x2, 5 ep, 1M)* | `2,430` | `"O"` | `30.27` / `68.13` | `0.1954` | `0.8055` / `0.0083` | `0.9819` / `0.9765` | `-0.4231` / `-1.8911` |
 | **Push-T `Uniform-256` (`s42`, L4)** | `512` | `"N"` | `81.27` / `88.29` | `0.7305` | `0.2661` / `0.0124` | `agent_xy: 0.875 / 0.719` | `block_xy: 0.835 / 0.580` · `ori: 0.860 / 0.353` |
 | **Push-T `socaJEPA-96` (`s42`, L4, 9 ep)** | `512` | `"N"` | `88.96` / `92.79` | `0.7647` | `0.2320` / `0.0095` | `agent_xy: 0.907 / 0.747` | `block_xy: 0.729 / 0.141` · `ori: 0.071 / -1.275` |
 | **Push-T `Uniform-64` (`s42`, L4, 9 ep)** | `512` | `"N"` | `88.54` / `91.04` | `0.7585` | `0.2381` / `0.0094` | `agent_xy: 0.920 / 0.837` | `block_xy: 0.764 / 0.463` · `ori: 0.295 / -0.449` |
+| *Push-T 10k `socaJEPA-96+learned_quadtree` (`s42`, T4 x2, 3 ep)* | `512` | `"N"` | `67.52` / `66.50` | `0.6923` | `0.3051` / `0.0101` | `agent_xy: 0.930 / 0.928` | `block_xy: 0.789 / 0.681` · `ori: -0.324 / -0.676` |
+| *Push-T 10k `socaJEPA-96` (`sr_rope`, `s42`, T4 x2, 3 ep)* | `512` | `"O"` | `57.14` / `68.17` | `0.2580` | `0.7412` / `0.0096` | `agent_xy: 0.957 / 0.944` | `block_xy: 0.713 / 0.583` · `ori: -0.854 / -0.996` |
+| *Push-T 10k `socaJEPA-96` (`sr_rope+attn_pool`, `s42`, T4 x2, 3 ep)* | `512` | `"O"` | `32.98` / `55.33` | `0.1962` | `0.8030` / `0.0089` | `agent_xy: 0.959 / 0.964` | `block_xy: 0.759 / 0.717` · `ori: -0.847 / -1.016` |
+| *Push-T 10k `Uniform-64+learned_quadtree` (`s42`, T4 x2, 3 ep)* | `512` | `"O"` | `69.87` / `65.24` | `0.0270` | `0.9728` / `0.0122` | `agent_xy: 0.897 / 0.848` | `block_xy: 0.648 / 0.697` · `ori: -0.858 / -0.943` |
 
 ### 4.2 Gaze Emergence & Distractor Suppression
 
@@ -95,9 +116,15 @@ Compiled empirical results across all Research Questions (**RQ1–RQ4**) and Sta
 | **FourRoom `socaJEPA-96` (`s42`, L4, 7 ep)** | **`100.0%` / `100.0%`** | `94.5%` / `93.7%` | `0.68` / `0.74` | `1.54%` | `12.3%` | `1.088e-5` |
 | **FourRoom `Random-Split-96` (`s42`, L4, 7 ep)** | `12.9%` / `15.0%` *(r1: `68.2%` / `75.0%`)* | — | — | `1.63%` | `13.0%` | — |
 | *FourRoom Mini Smoke (`s42`, T4 x2, 250k, 3 ep)* | `100.0%` / `100.0%` | `93.5%` / `94.9%` | `0.71` / `0.61` | `0.67%` | `5.4%` | `4.212e-5` |
+| *FourRoom Mini `socaJEPA-96+learned_quadtree` (`s42`, T4 x2, 5 ep, 1M)* | `100.0%` / `100.0%` | `94.7%` / `96.0%` | `0.63` / `0.57` | `0.50%` | `4.0%` | `3.336e-6` |
+| *FourRoom Mini `socaJEPA-96` (`sr_rope+attn_pool`, `s42`, T4 x2, 5 ep, 1M)* | `100.0%` / `100.0%` | `94.7%` / `95.9%` | `0.67` / `0.59` | `3.66%` | `29.3%` | `3.558e-5` |
 | **Push-T `socaJEPA-96` (`s42`, L4, 9 ep)** | **`100.0%` / `100.0%`** | `97.9%` / `95.7%` | `1.30` / `1.39` | *n/a* | *n/a* | `5.343e-4` |
+| *Push-T 10k `socaJEPA-96+learned_quadtree` (`s42`, T4 x2, 3 ep)* | `100.0%` / `100.0%` | `94.7%` / `95.5%` | `1.27` / `1.08` | *n/a* | *n/a* | `6.148e-5` |
+| *Push-T 10k `socaJEPA-96` (`sr_rope`, `s42`, T4 x2, 3 ep)* | `100.0%` / `100.0%` | `97.0%` / `94.5%` | `1.24` / `1.22` | *n/a* | *n/a* | `8.936e-5` |
+| *Push-T 10k `socaJEPA-96` (`sr_rope+attn_pool`, `s42`, T4 x2, 3 ep)* | `100.0%` / `100.0%` | `97.3%` / `94.9%` | `1.27` / `1.47` | *n/a* | *n/a* | `5.828e-4` |
+| *Push-T 10k `Uniform-64+learned_quadtree` (`s42`, T4 x2, 3 ep)* | — | — | — | *n/a* | *n/a* | — |
 
-*Push-T `socaJEPA-96` block recall: live exact `70.7%` / r1 `95.9%`; goal exact `100.0%` / r1 `100.0%`. Push-T `Uniform-64` has no gaze head (gaze and H3 STE diagnostics are `n/a`); Push-T `Uniform-256` is the downloaded official checkpoint with no gaze head.*
+*Push-T `socaJEPA-96` (L4 9 ep) block recall: live exact `70.7%` / r1 `95.9%`; goal exact `100.0%` / r1 `100.0%`. Push-T 10k `3 ep` pilots: `socaJEPA-96+learned_quadtree` live exact `49.2%` / r1 `93.2%` (goal `90.5%` / `100.0%`; 512-frame X-ray) and split recall eval `48.4%` / r1 `93.5%` (2,514 frames); `socaJEPA-96` (`sr_rope+cls`) live exact `62.5%` / r1 `95.5%` (goal `81.0%` / `100.0%`) and split recall eval `61.7%` / r1 `95.1%`; `socaJEPA-96` (`sr_rope+attn_pool`) live exact `62.1%` / r1 `94.0%` (goal `100.0%` / `100.0%`; 512-frame X-ray) and split recall eval `62.1%` / r1 `94.4%` (2,514 frames). FourRoom mini `sr_rope+attn_pool` distractor split `3.66%` (chance `1.56%`) and distractor recall any `29.3%` are elevated vs. the `learned_quadtree` mini (`0.50%` / `4.0%`) and Stage-0 `socaJEPA-96` (`1.54%` / `12.3%`) despite `92.0%` planning SR. Push-T `Uniform-64` arms (L4 9 ep and T4 3 ep) have no gaze head (gaze and H3 STE diagnostics are `n/a`); Push-T `Uniform-256` is the downloaded official checkpoint with no gaze head. The Push-T 10k `3 ep` arms are preliminary pilots, not main-table evidence.*
 
 ### 4.3 Push-T Seed-42 Diagnostic Flag (Block-Pose Probing, Pooling Bottleneck & Baseline Gap)
 
@@ -299,7 +326,58 @@ Live `socaJEPA-96` split recall on `2,514` val frames (`quadtree_b`, `num_splits
 
 - **The projector does NOT destroy pooled block-region orientation.** `socaJEPA-96` `block_coarse_mean_post` `block_ori` R² = **`0.795`** (stat-aligned `0.773`), and feeding that pooled vector through Level-2 gives `l2_from_block_coarse_mean` = **`0.732`** — both above the `0.65` gate, with circular MAE `13.1°` / `15.5°`. `Uniform-64` gives `0.723` / `0.710` / `0.531`, and `Uniform-256`'s pooled features retain `0.751–0.802`. So the failure is specifically **`[CLS]`-only aggregation for the planning embedding**, not missing spatial features or a projector that erases orientation.
 - **Yet global mean pooling is not enough:** `token_mean_all_post` `block_ori` is only `0.660` (`soca96`), `0.621` (`Uniform-64`), `0.751` (`Uniform-256`), and `l2_from_token_mean_all` is `0.598` / `0.608` / `0.596` — below `block_coarse_mean_post` (`0.795`) and below `Uniform-256`'s `[CLS]` (`0.874`). Plain `MeanPool` is expected to help but not close the gap.
-- **Attention is already placed on the block** (`0.247` final-4 `[CLS]` mass vs `0.207` agent), and split-flicker is not the primary cause. **Next action according to the gate:** prototype a **gaze/attention-pooled readout** (or block-coarse pooled readout) on the cheap Kaggle 10k smoke test and recheck FourRoom gates; hold Push-T seeds `43/44` until a pooled readout closes the `block_ori` planning gap. If the pooled readout does not translate into planning SR, Cube seed `42` becomes valuable to test whether the orientation gap is systemic across pixel-contact domains.
+- **Attention is already placed on the block** (`0.247` final-4 `[CLS]` mass vs `0.207` agent), and split-flicker is not the primary cause. **Next action according to the gate:** prototype a **gaze/attention-pooled readout** (or block-coarse pooled readout) on the cheap Kaggle 10k smoke test and recheck FourRoom gates; hold Push-T seeds `43/44` until a pooled readout closes the `block_ori` planning gap. If the pooled readout does not translate into planning SR, Cube seed `42` becomes valuable to test whether the orientation gap is systemic across pixel-contact domains. *(Follow-up: `readout_mode="attn_pool"` was implemented and piloted at 3 epochs — see §4.4.1–§4.4.3; it did not close the pooled `block_ori` gap at `21.4k` steps.)*
+
+### 4.4 Kaggle `T4 x2` Pilot Deep Probes (`Seed 42`, 3–5 ep) — *Preliminary, Not Main-Table Evidence*
+
+Zero-training read-only deep probes on the seed-42 saved Kaggle pilot checkpoints (`2,514` val frames, `21` episodes, `frameskip=1`; GroupKFold-5 episode-disjoint; Ridge alpha sweep `[0.01 … 1000]` with best-$R^2$ reporting). All four Push-T arms below are `3 ep` (`21,375` steps, Kaggle `T4 x2` `16-mixed`) trained on `Hanifanrn/pusht-10k`; compare them to the 9-ep L4 checkpoints in §4.3 only descriptively because training data (`Hanifanrn/pusht-10k` vs. the L4 Push-T training data), epoch budget, and precision differ. `socaJEPA-96` (`sr_rope + cls`) is the RoPE control; `socaJEPA-96` (`learned_quadtree + cls`) and `Uniform-64` (`learned_quadtree + cls`) are the no-RoPE arms; `socaJEPA-96` (`sr_rope + attn_pool`) replaces `[CLS]` with a RoPE-free attention-pooled readout. For the `attn_pool` arm, deep-probe `cls_pre` / `cls_post` are the attention-pooled readout vector at token index `0` (no literal `[CLS]` token), and “`[CLS]` attention” is the layer-12 readout query's spatial attention weights.
+
+#### 4.4.1 Planning SR & Failure Geometry (`50` fixed tasks)
+
+| Arm | `pos_mode` / readout | Epochs | Planning SR | Rotation `0–10°` | `10–30°` | `30–60°` | `60–180°` | Rotation Pearson `r` (`p`) | Rotation MW `p` | Block-translation `r` (`p`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `socaJEPA-96` *(L4, ref.)* | `sr_rope` / `cls` | `9` | **`34.0%` (`17/50`)** | `75.0%` (`3/4`) | `80.0%` (`4/5`) | `37.5%` (`3/8`) | `21.21%` (`7/33`) | `-0.4337` (`0.0017`) | `0.0016` | `-0.3905` (`0.0051`) |
+| **`socaJEPA-96`** *(T4 x2 pilot)* | `learned_quadtree` / `cls` | `3` | **`16.0%` (`8/50`)** | `50.0%` (`2/4`) | `80.0%` (`4/5`) | `12.5%` (`1/8`) | `3.03%` (`1/33`) | **`-0.5298` (`7.6e-5`)** | **`0.000223`** | `-0.2775` (`0.051`) |
+| **`socaJEPA-96`** *(T4 x2 pilot)* | `sr_rope` / `attn_pool` | `3` | **`8.0%` (`4/50`)** | `25.0%` (`1/4`) | `20.0%` (`1/5`) | `0.0%` (`0/8`) | `6.06%` (`2/33`) | `-0.1437` (`0.319`) | `0.325` | `-0.0531` (`0.714`) |
+
+- Rotation dependence steepens at 3 epochs for `learned_quadtree + cls` (`mean success rotation 23.87°` vs. failure `96.98°`; Spearman `ρ = -0.5293, p = 7.7e-5`). The `attn_pool` arm's rotation correlation is non-significant (`mean success 60.63°` vs. failure `87.43°`) amid low SR in every bin (`1/4`, `1/5`, `0/8`, `2/33`), so it does not represent solved orientation. Against `learned_quadtree + cls`, discordant outcomes are: both success `2`, both fail `40`, only `learned_quadtree + cls` success `6` (mean rotation `27.88°`), only `attn_pool` success `2` (`109.40°`); exact McNemar `p = 0.289`. `Uniform-64 + learned_quadtree` and `socaJEPA-96` (`sr_rope + cls`) still only have 5-task smoke evals (`0/5`, `1/5`), so no 50-task `sr_rope + cls` control exists yet.
+
+#### 4.4.2 Ridge Probing $R^2$ (deep, `2,514` frames, `frameskip=1`)
+
+| Target / Feature | `socaJEPA-96` `learned_quadtree` / `cls` (`3 ep`) | `socaJEPA-96` `sr_rope` / `cls` (`3 ep`) | `socaJEPA-96` `sr_rope` / `attn_pool` (`3 ep`) | `Uniform-64` `learned_quadtree` / `cls` (`3 ep`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`agent_xy`** `cls_pre` | `0.940` | `0.969` | `0.961` | `0.930` |
+| `agent_xy` `cls_post` | `0.931` | `0.961` | `0.968` | `0.865` |
+| `agent_xy` `l2_embed` | `0.919` | `0.945` | `0.940` | `0.764` |
+| `agent_xy` `block_coarse_mean` *(pre / post / l2)* | `0.805 / 0.860 / 0.785` | `0.857 / 0.773 / 0.654` | `0.889 / 0.830 / 0.786` | `0.606 / 0.554 / 0.558` |
+| **`block_xy`** `cls_pre` | `0.798` | `0.752` | `0.803` | `0.739` |
+| `block_xy` `cls_post` | `0.715` | `0.631` | `0.726` | `0.700` |
+| `block_xy` `l2_embed` | `0.571` | `0.663` | `0.686` | `0.624` |
+| `block_xy` `block_coarse_mean` *(pre / post / l2)* | `0.865 / 0.815 / 0.719` | `0.677 / 0.413 / 0.270` | `0.853 / 0.768 / 0.620` | `0.843 / 0.818 / 0.831` |
+| **`block_ori`** `cls_pre` *(circ MAE°)* | `0.053` (`46.8°`) | `-0.157` (`52.9°`) | `-0.116` (`51.1°`) | `-0.047` (`50.4°`) |
+| `block_ori` `cls_post` | `-0.104` (`50.6°`) | `-0.200` (`54.0°`) | `-0.182` (`52.5°`) | `-0.246` (`55.1°`) |
+| `block_ori` `l2_embed` | `-0.166` (`55.1°`) | `-0.234` (`55.2°`) | `-0.243` (`55.5°`) | `-0.392` (`58.8°`) |
+| `block_ori` `token_mean_all` | `-0.116` (`52.2°`) | `-0.174` (`53.6°`) | `-0.165` (`52.2°`) | `-0.250` (`56.6°`) |
+| `block_ori` `block_coarse_mean` *(pre / post / aligned / l2)* | `0.523 / 0.411 / 0.262 / 0.341` (`24.0° / 28.3° / 35.5° / 32.0°`) | `0.590 / 0.556 / 0.506 / 0.534` (`21.8° / 23.3° / 24.4° / 23.7°`) | `0.630 / 0.612 / 0.491 / 0.551` (`20.6° / 22.2° / 27.2° / 24.9°`) | `0.311 / 0.214 / 0.193 / 0.218` (`34.6° / 38.8° / 38.1° / 32.7°`) |
+| `block_ori` `block_fine_mean` *(pre / post)* | `0.172 / 0.118` (`37.0° / 40.7°`) | `0.267 / 0.261` (`36.7° / 36.7°`) | `0.235 / 0.206` (`37.7° / 37.4°`) | — *(no fine tokens)* |
+
+*`l2` in the `block_coarse_mean` rows is `l2_from_block_coarse_mean`; circular MAE is the best-alpha Ridge prediction error in degrees (`block_ori` only).*
+
+#### 4.4.3 Final-4 `[CLS]` Attention Mass (`radius = 0.25`) & Split/Gaze Recall
+
+| Arm | `pos_mode` / readout | self | agent | block | background | overlap | coarse | fine | Split recall eval (`m=8`) agent / block exact / r1 | X-ray block recall live exact / r1 (`512`f) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `socaJEPA-96` (`3 ep`) | `learned_quadtree` / `cls` | `0.0519` | `0.2621` | `0.3264` | `0.4459` | `0.0864` | `0.7986` | `0.1495` | `100%` / `48.4%` / `93.5%` | `49.2%` / `93.2%` |
+| `socaJEPA-96` (`3 ep`) | `sr_rope` / `cls` | `0.0038` | `0.2340` | `0.1674` | `0.6510` | `0.0562` | `0.8135` | `0.1827` | `100%` / `61.7%` / `95.1%` | `62.5%` / `95.5%` |
+| `socaJEPA-96` (`3 ep`) | `sr_rope` / `attn_pool` | `0.0000` | `0.1690` | `0.1407` | `0.7390` | `0.0487` | `0.8473` | `0.1527` | `100%` / `62.1%` / `94.4%` | `62.1%` / `94.0%` |
+| `Uniform-64` (`3 ep`) | `learned_quadtree` / `cls` | `0.0128` | `0.0539` | `0.0416` | `0.9001` | `0.0082` | `0.9872` | `0.0000` | — *(no split tokenizer)* | — *(no gaze head)* |
+
+*For the `sr_rope / attn_pool` row, attention is the layer-12 readout query's spatial attention (`cls_self = 0.0`, no literal `[CLS]` token); goal recall in X-ray is `100%` exact / `100%` r1 and live/goal top-8 mass `97.3% / 94.9%` (entropy `1.27 / 1.47`).*
+
+- **At `3 ep`, no arm solves `block_ori` in its readout vector:** against the matched 3-ep `sr_rope + cls` control on the same `pusht-10k` data, `learned_quadtree + cls` is similar on `agent_xy` (`cls_pre/cls_post/l2 = 0.940/0.931/0.919` vs. `0.969/0.961/0.945`) and `block_xy` (`0.798/0.715/0.571` vs. `0.752/0.631/0.663`), while `block_ori` remains near zero in `[CLS]`/`L2` for both (`cls_pre 0.053` vs. `-0.157`; `block_coarse_mean 0.523` vs. `0.590`). `sr_rope + attn_pool` is slightly stronger on spatial features (`cls_pre/cls_post/l2` `block_xy = 0.803/0.726/0.686`; `block_coarse_mean` `block_ori = 0.630` vs. `0.590`), but its pooled readout still fails `block_ori` (`cls_pre -0.116`, `cls_post -0.182`, `l2 -0.243`) and 50-task SR is `8.0%` (`4/50`) vs. `16.0%` (`8/50`) for `learned_quadtree + cls` (exact McNemar `p = 0.289`; no 50-task `sr_rope + cls` control yet). Comparing to the 9-ep L4 run (`cls_post` `block_xy 0.191`; `block_coarse_mean` `block_ori 0.837`) is confounded by training data, precision, and epoch budget, so the 3-ep pilots mainly show that orientation has not emerged in the readout/pooled tokens yet at `21.4k` steps.
+- **`learned_quadtree` shifts `[CLS]` attention toward the block, while `attn_pool` puts less mass there:** final-4 block mass is `32.6%` for `learned_quadtree + cls`, `16.7%` for `sr_rope + cls`, `14.1%` for `sr_rope + attn_pool` (with `73.9%` background), and `4.2%` for `Uniform-64` (no gaze supervision). Split-recall eval (`m=8`) shows `socaJEPA-96` `100%` agent recall on all three arms, with block exact/r1 `48.4%`/`93.5%` (`learned_quadtree + cls`), `61.7%`/`95.1%` (`sr_rope + cls`), and `62.1%`/`94.4%` (`sr_rope + attn_pool`). The `attn_pool` arm's X-ray goal block recall is `100%/100%`, live `62.1%/94.0%`.
+- **FourRoom mini pilots (`5 ep`, `1M`, `50` tasks):** `learned_quadtree + cls` reached `80.0%` (`40/50`) with `status="O"` (`erank(H)=55.96`, `f_H=0.1295`), and `sr_rope + attn_pool` reached `92.0%` (`46/50`, `status="O"`, `erank(H)=30.27`, `f_H=0.1954`, `100%` agent gaze recall; §3.3, §4.1–4.2). Both are X-ray only (no `probe_deep` JSON). The two mini runs share `T4 x2` hardware/precision/budget/data but differ in both `pos_mode` and readout (`b=3, c=9`, exact McNemar `p = 0.146`), and neither is a controlled comparison to Stage-0 L4 `90.0%` (§3.3 footnote). The `attn_pool` mini also has an elevated distractor split rate `3.66%` (chance `1.56%`) / distractor recall any `29.3%` vs. `0.50%` / `4.0%` for the `learned_quadtree` mini.
+- **Follow-up (`attn_pool` pilot done):** `readout_mode="attn_pool"` did not close `block_ori` at 3 epochs (`21.4k` steps) and has not improved Push-T 10k planning SR over the 3-ep `learned_quadtree + cls` baseline (`p = 0.289`). Next cheap check: 50-task eval of the existing 3-ep `sr_rope + cls` checkpoint (~57–59 min, no training) to isolate readout from eval noise; optionally a matched FourRoom mini `sr_rope + cls` (`5 ep`, `1M`, ~7.5h). Hold Colab `L4` Push-T seeds `43/44` until a readout/config closes `block_ori` without losing spatial sharpness.
 
 ---
 

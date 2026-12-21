@@ -29,6 +29,7 @@ class GpuVramAndThroughputCallback(_CallbackBase):
         self._batch_t0: float | None = None
         self._step_times_ms: list[float] = []
         self._epoch_records: list[dict] = []
+        self._loaded_prior: bool = False
 
     @staticmethod
     def _is_cuda_device(device) -> bool:
@@ -41,7 +42,11 @@ class GpuVramAndThroughputCallback(_CallbackBase):
             torch.cuda.reset_peak_memory_stats(pl_module.device)
 
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
-        self._batch_t0 = time.perf_counter()
+        now = time.perf_counter()
+        if self._epoch_t0 is None:
+            # Handles mid-epoch resume where on_train_epoch_start is skipped.
+            self._epoch_t0 = now
+        self._batch_t0 = now
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
         if self._batch_t0 is not None:
@@ -95,8 +100,22 @@ class GpuVramAndThroughputCallback(_CallbackBase):
         if not getattr(trainer, "is_global_zero", True):
             return
 
+        cur_epoch = int(getattr(trainer, "current_epoch", len(self._epoch_records)))
+        out_path = self.run_dir / "train_efficiency.json"
+        if not self._loaded_prior:
+            self._loaded_prior = True
+            if out_path.is_file() and cur_epoch > 0:
+                try:
+                    prior = json.loads(out_path.read_text())
+                    prior_epochs = prior.get("epochs", []) if isinstance(prior, dict) else []
+                    kept = [r for r in prior_epochs if isinstance(r, dict) and int(r.get("epoch", -1)) < cur_epoch]
+                    if kept:
+                        self._epoch_records = kept + self._epoch_records
+                except Exception:
+                    pass
+
         rec = {
-            "epoch": int(getattr(trainer, "current_epoch", len(self._epoch_records))),
+            "epoch": cur_epoch,
             "device": gpu_name,
             "num_steps": len(times),
             "epoch_sec": round(epoch_sec, 2),
@@ -105,7 +124,10 @@ class GpuVramAndThroughputCallback(_CallbackBase):
             "peak_alloc_gb": round(peak_alloc_gb, 3),
             "peak_reserved_gb": round(peak_res_gb, 3),
         }
+        # Deduplicate by epoch so re-running an epoch replaces its entry cleanly.
+        self._epoch_records = [r for r in self._epoch_records if int(r.get("epoch", -1)) != cur_epoch]
         self._epoch_records.append(rec)
+        self._epoch_records.sort(key=lambda r: int(r.get("epoch", -1)))
         print(
             f"[Efficiency] Epoch {rec['epoch']} | {gpu_name} | "
             f"peak_alloc={rec['peak_alloc_gb']:.2f} GB | peak_reserved={rec['peak_reserved_gb']:.2f} GB | "
@@ -119,7 +141,9 @@ class GpuVramAndThroughputCallback(_CallbackBase):
             "epochs": self._epoch_records,
         }
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        (self.run_dir / "train_efficiency.json").write_text(json.dumps(summary, indent=2) + "\n")
+        tmp_path = out_path.with_name(out_path.name + ".tmp")
+        tmp_path.write_text(json.dumps(summary, indent=2) + "\n")
+        tmp_path.replace(out_path)
 
 
 class SocaGazeGradNormCallback(_CallbackBase):

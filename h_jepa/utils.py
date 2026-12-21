@@ -376,18 +376,35 @@ def is_global_zero_process() -> bool:
     return True
 
 
+def _resolve_visual_encoder_cfg(cfg):
+    """Return the visual encoder config node for both plain and FusionEncoder (AntMaze) configs."""
+    enc = cfg.level1.encoder
+    if "pixel_encoder" in enc and "encoder" in enc.pixel_encoder:
+        return enc.pixel_encoder.encoder
+    return enc
+
+
 def build_run_fingerprint(cfg) -> dict:
     """Return canonical identity fields that must match when resuming a run."""
+    vis_enc = _resolve_visual_encoder_cfg(cfg)
+    coarse_idm = cfg.level1.get("coarse_idm", None)
     return {
         "env": str(cfg.env),
         "output_model_name": str(cfg.output_model_name),
         "seed": int(cfg.seed),
         "img_size": int(cfg.img_size),
         "patch_size": int(cfg.patch_size),
-        "encoder_type": str(cfg.level1.encoder.type),
-        "encoder_mode": str(cfg.level1.encoder.get("mode", "uniform")),
-        "pos_mode": str(cfg.level1.encoder.get("pos_mode", "sr_rope")),
-        "readout_mode": str(cfg.level1.encoder.get("readout_mode", "cls")),
+        "encoder_type": str(vis_enc.type),
+        "encoder_mode": str(vis_enc.get("mode", "uniform")),
+        "pos_mode": str(vis_enc.get("pos_mode", "sr_rope")),
+        "readout_mode": str(vis_enc.get("readout_mode", "cls")),
+        "ste_enabled": bool(vis_enc.get("ste_enabled", True)),
+        "num_splits": int(vis_enc.get("num_splits", 0)),
+        "num_rand_splits": int(vis_enc.get("num_rand_splits", 0)),
+        "rand_split_seed": int(vis_enc.get("rand_split_seed", 0)),
+        "coarse_idm_enabled": bool(coarse_idm.get("enabled", False)) if coarse_idm is not None else False,
+        "coarse_idm_lambda_idm": float(coarse_idm.get("lambda_idm", 0.0)) if coarse_idm is not None else 0.0,
+        "coarse_idm_lambda_gaze": float(coarse_idm.get("lambda_gaze", 0.0)) if coarse_idm is not None else 0.0,
         "batch_size": int(cfg.loader.batch_size),
         "devices": str(cfg.trainer.devices),
         "precision": str(cfg.trainer.precision),
@@ -419,10 +436,12 @@ def _find_existing_run_artifacts(run_dir: Path) -> list[Path]:
     for candidate in (
         run_dir / "lightning_resume" / "last.ckpt",
         run_dir / RESUME_META_FILENAME,
-        run_dir / "spt" / "metrics.csv",
     ):
         if candidate.is_file():
             found.append(candidate)
+    spt_dir = run_dir / "spt"
+    if spt_dir.is_dir():
+        found.extend(sorted(p for p in spt_dir.rglob("metrics.csv") if p.is_file()))
     found.extend(sorted(p for p in run_dir.glob("*_object.ckpt") if p.is_file()))
     return found
 
@@ -497,15 +516,19 @@ def validate_run_resume_state(
         meta = json.loads(meta_path.read_text())
         saved_fp = dict(meta["fingerprint"])
         saved_max_epochs = meta.get("max_epochs")
-        # Backfill pos_mode/readout_mode for legacy resume_meta.json files written before they were tracked.
-        if "pos_mode" not in saved_fp or "readout_mode" not in saved_fp:
-            if cfg_path.is_file():
-                saved_cfg_fp = build_run_fingerprint(OmegaConf.load(cfg_path))
-                saved_fp.setdefault("pos_mode", saved_cfg_fp["pos_mode"])
-                saved_fp.setdefault("readout_mode", saved_cfg_fp["readout_mode"])
-            else:
-                saved_fp.setdefault("pos_mode", "sr_rope")
-                saved_fp.setdefault("readout_mode", "cls")
+        # Backfill pos_mode/readout_mode and newer ablation keys for legacy resume_meta.json files.
+        missing_keys = [k for k in current_fp if k not in saved_fp]
+        if missing_keys:
+            saved_cfg_fp = build_run_fingerprint(OmegaConf.load(cfg_path)) if cfg_path.is_file() else None
+            for k in missing_keys:
+                if saved_cfg_fp is not None:
+                    saved_fp.setdefault(k, saved_cfg_fp[k])
+                elif k == "pos_mode":
+                    saved_fp.setdefault(k, "sr_rope")
+                elif k == "readout_mode":
+                    saved_fp.setdefault(k, "cls")
+                else:
+                    saved_fp.setdefault(k, current_fp[k])
     elif cfg_path.is_file():
         saved_cfg = OmegaConf.load(cfg_path)
         saved_fp = build_run_fingerprint(saved_cfg)

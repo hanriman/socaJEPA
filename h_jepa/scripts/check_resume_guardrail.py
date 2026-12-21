@@ -43,28 +43,35 @@ def main() -> None:
     if not OmegaConf.has_resolver("eval"):
         OmegaConf.register_new_resolver("eval", eval)
 
-    overrides = [
+    base_overrides = [
         f"seed={int(args.seed)}",
         f"resume_mode={args.resume_mode}",
     ]
     if args.output_model_name is not None:
-        overrides.append(f"output_model_name={args.output_model_name}")
-    if args.pos_mode is not None:
-        overrides.append(f"level1.encoder.pos_mode={args.pos_mode}")
-    if args.readout_mode is not None:
-        overrides.append(f"level1.encoder.readout_mode={args.readout_mode}")
+        base_overrides.append(f"output_model_name={args.output_model_name}")
     if args.batch_size is not None:
-        overrides.append(f"loader.batch_size={int(args.batch_size)}")
+        base_overrides.append(f"loader.batch_size={int(args.batch_size)}")
     if args.devices is not None:
-        overrides.append(f"trainer.devices={args.devices}")
+        base_overrides.append(f"trainer.devices={args.devices}")
     if args.precision is not None:
-        overrides.append(f"trainer.precision={args.precision}")
+        base_overrides.append(f"trainer.precision={args.precision}")
     if args.max_epochs is not None:
-        overrides.append(f"trainer.max_epochs={int(args.max_epochs)}")
+        base_overrides.append(f"trainer.max_epochs={int(args.max_epochs)}")
 
     cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
     with initialize_config_dir(version_base=None, config_dir=cfg_dir):
-        cfg = compose(config_name=args.config_name, overrides=overrides)
+        base_cfg = compose(config_name=args.config_name, overrides=base_overrides)
+        enc = base_cfg.level1.encoder
+        is_fusion = "pixel_encoder" in enc and "encoder" in enc.pixel_encoder
+        vis_enc = enc.pixel_encoder.encoder if is_fusion else enc
+        enc_prefix = "level1.encoder.pixel_encoder.encoder" if is_fusion else "level1.encoder"
+        overrides = list(base_overrides)
+        if str(vis_enc.type).lower() == "socajepa":
+            if args.pos_mode is not None:
+                overrides.append(f"{enc_prefix}.pos_mode={args.pos_mode}")
+            if args.readout_mode is not None:
+                overrides.append(f"{enc_prefix}.readout_mode={args.readout_mode}")
+        cfg = compose(config_name=args.config_name, overrides=overrides) if overrides != base_overrides else base_cfg
 
     hjepa_home = Path(os.environ.get("HJEPA_HOME", str(Path.home() / ".stable_worldmodel"))).expanduser()
     ckpt_root = hjepa_home / "ckpts"

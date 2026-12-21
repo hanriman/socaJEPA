@@ -18,7 +18,7 @@ Compiled empirical results across all Research Questions (**RQ1–RQ4**) and Sta
 | **2. Dual Gradients** | Both H1/H2 (`IDM → KL`) and H3 (`STE`) deliver finite non-zero grads | — | Live `gaze`, `scout`, `cidm` grad norms $> 0$ across `50,050` steps; final H3 STE grad norm `= 1.088e-5` | **PASS** |
 | **3. Latent Health** | `status not in {"D", "C"}`, `cos_Z < 0.05`, calibrated vs. `Uniform-256` | `status = "O"` · `erank(H)=42.7` · `erank(Z)=83.7` · `f_H=0.154` | **`status = "N"` · `erank(H)=60.5` · `erank(Z)=91.2` · `f_H=0.750`** (`cos_Z = 0.0045`) | **PASS** |
 | **4. Emergent Lock-On** | Agent cell recall $> 62.5\%$ on live $o_t$ and goal $o_{\text{goal}}$ | — | **`100.0%` live exact / `100.0%` goal exact** (`top8_mass = 94.5% / 93.7%`) | **PASS** |
-| **5. Planning Integrity** | Competitive with/beats `Uniform-256` (`81.3 ± 6.7%` paper ref); beats controls | `86.0%` (`43/50`) | **`90.0%` (`45/50`)** *(vs. `Random-Split-96`: `0.0%`; `Uniform-64`: `94.0%`)* | **PASS** |
+| **5. Planning Integrity** | Competitive with/beats `Uniform-256` (`81.3 ± 6.7%` paper ref); beats controls | `86.0%` (`43/50`) | **`90.0%` (`45/50`)** *(vs. legacy per-frame `Random-Split-96`: `0.0%` ††; `Uniform-64`: `94.0%`)* | **PASS** |
 
 ---
 
@@ -29,7 +29,7 @@ Compiled empirical results across all Research Questions (**RQ1–RQ4**) and Sta
 | **FourRoomDistractors** *(`7 ep`, `224×224`)* | `Uniform-256` *(Official HF)* | `256` | `86.0%` (`43/50`) | — | — | — | `81.3 ± 6.7%` |
 | | **`socaJEPA-96`** *(Proposed)* | `96` | **`90.0%`** (`45/50`) | — | — | — | — |
 | | `Uniform-64` *(Coarse Floor)* | `64` | `94.0%` (`47/50`) | *n/a* | *n/a* | — | — |
-| | `Random-Split-96` *(Control)* | `96` | `0.0%` (`0/50`) | *n/a* | *n/a* | — | — |
+| | `Random-Split-96` *(Control)* | `96` | `0.0%` (`0/50`) *††* | *n/a* | *n/a* | — | — |
 | **Push-T** *(`9 ep`, `224×224`)* | `Uniform-256` *(Official HF)* | `256` | **`48.0%`** (`24/50`, `pymunk 7.3.0`; `34.0%` pre-pin) | — | — | — | `45.3 ± 1.3%` |
 | | **`socaJEPA-96`** *(Proposed)* | `96` | **`34.0%`** (`17/50`, `pymunk 7.3.0`; `28.0%`‡ pre-pin) | — | — | — | — |
 | | `Uniform-64` *(Coarse Floor)* | `64` | **`32.0%`** (`16/50`, `pymunk 7.3.0`; `24.0%`‡ pre-pin) | *n/a* | *n/a* | — | — |
@@ -67,6 +67,8 @@ Compiled empirical results across all Research Questions (**RQ1–RQ4**) and Sta
 *† Push-T epoch-time ranges are stitched from notebook outputs and resumed telemetry: `train_efficiency.json` was overwritten when each run auto-resumed mid-epoch (it retains only epochs 5–8, with epoch 5 `epoch_sec = 0`; pre-resume epochs 0–3 for `socaJEPA-96` and 0–4 for `Uniform-64` are in notebook output; epochs 4–5 were split across resumes). Both arms reached the full nominal `119,628` steps and emitted the standard “dataloader is not resumable” warning on resume. Push-T matched-batch profile (`profile_pusht_l4.json`, `L4 bf16 bs=128`): `Uniform-256` `19.037` GB alloc / `19.416` GB res / `881.1` ms; `socaJEPA-96` `9.232` GB / `9.695` GB / `625.6` ms (`1.2311` GFLOPs); `Uniform-64` `6.381` GB / `6.814` GB / `377.1` ms (`0.7451` GFLOPs). Planner solver wall-clock is not a clean model-speed measure because total optimizer iterations differ (`31,741` / `31,326` / `32,448`).*
 
 *‡ Push-T seed-42 paired comparisons on the same 50 tasks: all pairwise differences are statistically indistinguishable (exact McNemar: `Uniform-256` vs `socaJEPA-96` `p = 0.607`; `Uniform-256` vs `Uniform-64` `p = 0.267`; `socaJEPA-96` vs `Uniform-64` `p = 0.754`).*
+
+*†† Legacy control note (`2026-12-21` audit): The logged FourRoom `Random-Split-96` (`0.0%`, `xy R² = -0.149`) run used the old per-frame stochastic split, which collapsed under a `SIGReg` mask-jitter shortcut (`fit/pred_loss_level1` rose `0.358 → 0.594` while `erank(Z) = 122.5`). It has been replaced by a single clean seed-deterministic fixed 8-cell `random_split` (persisted inside the checkpoint buffer `fixed_rand_splits`) and will be re-run under `pos_mode = "learned_quadtree"`.*
 
 ### 3.3 Kaggle `T4 x2` Pilot Runs (`Seed 42`, `16-mixed`, `bs=64/GPU`) — *Preliminary, Not in Main 19-Run Table*
 

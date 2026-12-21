@@ -193,6 +193,7 @@ class SocaViT(nn.Module):
         readout_mode: str = "cls",
         readout_heads: int | None = None,
         readout_mlp_ratio: float = 2.0,
+        rand_split_seed: int = 0,
     ):
         super().__init__()
         size = str(size).lower()
@@ -228,6 +229,7 @@ class SocaViT(nn.Module):
             scout_dim=int(scout_dim),
             pos_mode=self.pos_mode,
             readout_mode=self.readout_mode,
+            rand_split_seed=int(rand_split_seed),
         )
 
         self.tokenizer = QuadTreeTokenizer(
@@ -242,6 +244,7 @@ class SocaViT(nn.Module):
             scout_depth=scout_depth,
             scout_heads=scout_heads,
             ste_enabled=ste_enabled,
+            rand_split_seed=rand_split_seed,
         )
 
         if self.readout_mode == "cls":

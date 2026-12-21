@@ -4,6 +4,49 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-21 — Full Repo Audit, Fixed-Seed `Random-Split-96`, Official H-JEPA Parity, `learned_quadtree` Defaults & Modular Test Redesign
+
+### 1. Research-Validity & Engineering Audit Fixes (with Reasoning)
+1. **Single Clean Fixed-Seed `random_split` Control ([tokenizer.py](../h_jepa/models/socajepa/tokenizer.py), [vit.py](../h_jepa/models/socajepa/vit.py), [fourroom_hjepa_l2_rand96.yaml](../h_jepa/config/train/fourroom_hjepa_l2_rand96.yaml), [pusht_hjepa_l2_rand96.yaml](../h_jepa/config/train/pusht_hjepa_l2_rand96.yaml)):**
+   - **Problem:** The prior FourRoom `Random-Split-96` run (`0.0%` SR, `xy R² = -0.149`) sampled independent i.i.d. 8-cell splits on every frame in training and used a chaotic pixel-mean hash in eval. Under `SIGReg`, this created a mask-jitter failure: encoding the unpredictable mask gave high variance (`erank(Z) = 122.5`, `f_H = 0.929`), while temporal unpredictability blew up `fit/pred_loss_level1` (`0.358 → 0.594`).
+   - **Why a single fixed-seed split instead of clip-consistent random splits:** A per-clip random mask ($M_b$ fixed across $T$, i.i.d. across batch $B$) would create an even subtler static-nuisance shortcut — encoding $M_b$ simultaneously satisfies `SIGReg` (huge batch variance across $\binom{64}{8} \approx 4.4\times 10^9$ patterns) *and* gives zero prediction loss ($M_{b,t+1} = M_{b,t}$), while breaking single-frame stateless parity between live $o_t$ and goal $o_{\text{goal}}$ in MPC. Fixing one sorted 8-cell subset once per run (`fixed_rand_splits` persistent buffer seeded by `rand_split_seed: ${seed}`) has zero batch variance, zero temporal jitter, and identical cells across train/eval/goal — cleanly isolating *adaptive state-dependent focus* (`socaJEPA-96`) from *static unguided 96-token allocation*.
+   - **Implementation & compatibility:** Registered `fixed_rand_splits` only when `tokenizer_mode == "random_split"` so `quadtree_b`, `quadtree_a`, and `uniform_64` state dicts remain bit-exact compatible with existing checkpoints; works identically with `pos_mode = "learned_quadtree"` and `uniform_64`. The earlier FourRoom `Random-Split-96` (`0.0%`) result is marked legacy (`††`) and queued for re-run.
+2. **Exact Checkpoint Stem Matching in Failure Analysis ([analyze_pusht_failures.py](../h_jepa/scripts/analyze_pusht_failures.py)):**
+   - **Problem & reasoning:** `_policy_stem_to_model` matched arms by prefix, so once `pusht_hjepa_l2_soca96_learned_quadtree_object.ckpt` exists it would collide with `pusht_hjepa_l2_soca96` (and `pusht_hjepa_l2`) and corrupt Push-T failure tables.
+   - **Fix:** Strip only the trailing `(?:_epoch_\d+)?_object$` suffix and require an exact arm name match.
+3. **AntMaze `FusionEncoder` Resume Guardrail & Fingerprint Hardening ([utils.py](../h_jepa/utils.py), [check_resume_guardrail.py](../h_jepa/scripts/check_resume_guardrail.py)):**
+   - **Problem & reasoning:** `build_run_fingerprint` and `check_resume_guardrail.py` read `cfg.model.level1.encoder.type` directly, which fails on AntMaze's `FusionEncoder` wrapper where `SocaViT` lives under `level1.encoder.pixel_encoder.encoder`. The fingerprint also omitted key ablation/tokenizer fields (`ste_enabled`, `num_splits`, `num_rand_splits`, `rand_split_seed`, `coarse_idm.{enabled,lambda_idm,lambda_gaze}`), risking silent cross-ablation resume, and `_find_existing_run_artifacts` checked non-existent `spt/metrics.csv` instead of recursive `spt/**/metrics.csv`.
+   - **Fix:** Added `_resolve_visual_encoder_cfg(cfg)` shared by both files, added the missing fingerprint fields with backward-compatible backfill for legacy `resume_meta.json`, and made `spt/**/metrics.csv` discovery recursive.
+4. **Mid-Epoch Resume Efficiency Telemetry ([callbacks.py](../h_jepa/models/socajepa/callbacks.py)):**
+   - **Problem & reasoning:** Resuming mid-epoch (seen in Push-T seed `42`) overwrote prior epochs in `train_efficiency.json` and recorded `epoch_sec = 0.0` because `on_train_epoch_start` had not run for the resumed epoch.
+   - **Fix:** `GpuVramAndThroughputCallback` lazily initializes `_epoch_t0` on the first resumed batch, loads and retains prior epochs (`< current_epoch`) from existing `train_efficiency.json`, deduplicates by epoch, and writes atomically via `.tmp`.
+5. **Profiler Flags & Eval Dashboard Fixes ([bench_vram_speed.py](../h_jepa/scripts/bench_vram_speed.py), Colab eval & diagnostics notebooks):**
+   - Added optional `--pos-mode` and `--readout-mode` overrides to `bench_vram_speed.py` (scoped to `type == "socajepa"` so `Uniform-256` stays untouched) so `learned_quadtree` can be profiled directly against `Uniform-256`.
+   - Fixed the always-false `(run_dir / "spt" / "metrics.csv").is_file()` check in all 4 Colab eval notebooks (`fourroom`, `pusht`, `cube`, `antmaze`) to scan `spt/` recursively, and added `pusht_hjepa_l2_soca96_learned_quadtree` to [pusht_diagnostics.ipynb](../notebooks/colab/pusht/pusht_diagnostics.ipynb).
+
+### 2. Official H-JEPA Version Parity & `learned_quadtree` Notebook Defaults
+1. **Exact Version Parity with Official `kevinghst/H-JEPA`:**
+   - **Reasoning:** To keep comparisons against official `H-JEPA 2` (`Uniform-256`) valid without environment drift, upstream H-JEPA core code (`hjepa.py`, `jepa.py`, `loss.py`, `eval.py`, `planning_eval.py`, `hierarchical_solver.py`, `hf_vit.py`, `stable_worldmodel/*`) remains strictly unmodified, and all notebooks now pin official versions.
+   - **Change:** All 9 Colab notebooks install **`torch==2.7.1+cu128`** and assert exact versions for `torch` (`+cu128`), `pymunk==7.3.0`, `mujoco==3.14.0`, `ogbench==1.2.1`, and `stable-pretraining==0.1.7`. All 3 Kaggle notebooks ([fourroom_mini_smoke_test.ipynb](../notebooks/kaggle/test/fourroom_mini_smoke_test.ipynb), [pusht_10k_smoke_test.ipynb](../notebooks/kaggle/test/pusht_10k_smoke_test.ipynb), [pusht_eval_only.ipynb](../notebooks/kaggle/test/pusht_eval_only.ipynb)) install `torch==2.7.1+cu128` with automatic fallback to PyPI `torch==2.7.1` if Kaggle's host NVIDIA driver does not support CUDA 12.8, plus the same pinned library assertions.
+2. **`POS_MODE = "learned_quadtree"` & `READOUT_MODE = "cls"` Default in All Notebooks:**
+   - **Reasoning:** `learned_quadtree + cls` removes SR-RoPE's absolute-orientation conflict on Push-T (`16.0%` vs `8.0%` on 3-ep `pusht-10k`, while `attn_pool` gave zero gain over `cls` at `8.0%` vs `8.0%`, `p = 1.000`) and works uniformly across all 4 tokenizer modes (`quadtree_b`, `quadtree_a`, `random_split`, `uniform_64`). Keeping base Hydra YAMLs at `sr_rope` preserves backward compatibility with existing checkpoints and configs while notebooks explicitly pass the `learned_quadtree` override (guarded by `_IS_SOCA` so `Uniform-256` `vit` configs never hit Hydra struct errors) and default eval notebooks to `*_soca96_learned_quadtree`.
+
+### 3. Modular Unit Test Suite Redesign (`h_jepa/tests/`)
+- **Problem & reasoning:** `h_jepa/tests/test_socajepa.py` had grown into a 2,278-line monolith mixing critical architectural invariants with trivial boilerplate (e.g., matplotlib PNG byte-size checks and duplicated synthetic mocks), making regressions harder to locate and maintain.
+- **Redesign:** Replaced `test_socajepa.py` with 5 focused modules totaling 1,105 lines:
+  - [conftest.py](../h_jepa/tests/conftest.py) (`70L`) — shared fixtures & synthetic helpers.
+  - [test_tokenizer_and_vit.py](../h_jepa/tests/test_tokenizer_and_vit.py) (`291L`) — quadrant pixel alignment, FP32 SR-RoPE / `learned_quadtree` / `attn_pool` contracts & zero unused DDP params, fixed-seed `random_split` determinism, seed sensitivity, and non-registration on other modes.
+  - [test_training_core.py](../h_jepa/tests/test_training_core.py) (`356L`) — H1/H2/H3 dual gradient flow, `sparse_level1_encode` temporal alignment, AntMaze `FusionEncoder` E2E backward, and Hydra config composition.
+  - [test_resume_and_callbacks.py](../h_jepa/tests/test_resume_and_callbacks.py) (`190L`) — AntMaze fingerprint & guardrail checks, legacy backfill, mid-epoch resume efficiency merging, and `spawn` DataLoader pickling.
+  - [test_probing_and_analysis.py](../h_jepa/tests/test_probing_and_analysis.py) (`198L`) — SADL `N/O/D/C` classification, `probe_deep`, and `_policy_stem_to_model` non-collision.
+- **Verification:** Pruned low-value plotting/size smoke tests while strengthening core invariants and edge cases. `./.venv/bin/pytest h_jepa/tests -v` → **`49 passed in 19.25s`**; updated [README.md](../README.md) and Kaggle smoke notebooks to invoke `pytest h_jepa/tests -v`.
+
+### 4. Audit Items Intentionally Left Unchanged (with Reasoning)
+- **`probe_deep.py` `_ridge_alpha_sweep` (in-fold vs. nested alpha selection):** Left untouched so new `learned_quadtree` deep-probe outputs remain 1:1 comparable with all previously logged Push-T probe tables; scores are read as relative diagnostics across arms rather than held-out generalization bounds.
+- **`SocaGazeGradNormCallback` pre/post-clip grad norm logging under `16-mixed`:** Diagnostic-only metric; all full Colab `L4` runs use `bf16-mixed` (no `GradScaler`), and training dynamics are unaffected.
+
+---
+
 ## 2026-12-20 — Kaggle `T4 x2` `sr_rope + attn_pool` Pilots: FourRoom Mini `92.0%` (`46/50`) & Push-T 10k `3 ep` `8.0%` (`4/50`)
 
 ### Run Configurations & Telemetry

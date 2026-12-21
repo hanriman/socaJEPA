@@ -153,6 +153,7 @@ class QuadTreeTokenizer(nn.Module):
         scout_depth: int = 2,
         scout_heads: int = 3,
         ste_enabled: bool = True,
+        rand_split_seed: int = 0,
     ):
         super().__init__()
         mode = str(mode).lower()
@@ -174,6 +175,7 @@ class QuadTreeTokenizer(nn.Module):
         self.num_splits = int(num_splits)
         self.num_rand_splits = int(num_rand_splits)
         self.ste_enabled = bool(ste_enabled)
+        self.rand_split_seed = int(rand_split_seed)
 
         if self.mode in ("quadtree_b", "quadtree_a", "random_split"):
             if not (0 < self.num_splits <= self.num_coarse):
@@ -205,23 +207,15 @@ class QuadTreeTokenizer(nn.Module):
         self.register_buffer("coarse_geom", coarse_geom, persistent=False)  # (64, 3)
         self.register_buffer("fine_geom", fine_geom, persistent=False)  # (64, 4, 3)
 
-        # Deterministic per-frame content-hash buffers for Random-Split eval mode.
-        eval_gen = torch.Generator().manual_seed(0)
-        self.register_buffer(
-            "_eval_rand_weights",
-            torch.randn(in_chans, self.coarse_grid, self.coarse_grid, generator=eval_gen, dtype=torch.float32),
-            persistent=False,
-        )
-        self.register_buffer(
-            "_eval_rand_freqs",
-            torch.arange(1, self.num_coarse + 1, dtype=torch.float32) * 12.9898 + 78.233,
-            persistent=False,
-        )
-        self.register_buffer(
-            "_eval_rand_phases",
-            torch.rand(self.num_coarse, generator=eval_gen, dtype=torch.float32) * (2.0 * math.pi),
-            persistent=False,
-        )
+        # Persistent seed-deterministic fixed split indices for Random-Split-96 (no per-frame jitter).
+        if self.mode == "random_split":
+            rand_gen = torch.Generator().manual_seed(self.rand_split_seed)
+            fixed_idx = (
+                torch.randperm(self.num_coarse, generator=rand_gen, dtype=torch.long)[: self.num_splits]
+                .sort()
+                .values
+            )
+            self.register_buffer("fixed_rand_splits", fixed_idx, persistent=True)
 
     @property
     def num_spatial_tokens(self) -> int:
@@ -253,23 +247,17 @@ class QuadTreeTokenizer(nn.Module):
             return torch.cat([exploit_idx, rand_idx], dim=-1)
 
     def _select_random_splits(self, coarse_img: Tensor) -> Tensor:
-        """Select m random cells (stochastic in train mode; content-hashed deterministic in eval)."""
+        """Return the persistent seed-deterministic fixed cell subset identically in train and eval."""
         B = coarse_img.size(0)
-        if self.training:
-            rand_scores = torch.rand((B, self.num_coarse), device=coarse_img.device, dtype=torch.float32)
-            return torch.topk(rand_scores, k=self.num_splits, dim=-1).indices
-
-        G = self.coarse_grid
-        P = self.patch_size
-        with disable_autocast(coarse_img.device):
-            cell_means = coarse_img.float().reshape(B, coarse_img.size(1), G, P, G, P).mean(dim=(3, 5))
-            weights = self._eval_rand_weights.to(device=coarse_img.device, dtype=torch.float32)
-            sig = (cell_means * weights.unsqueeze(0)).sum(dim=(1, 2, 3))
-            freqs = self._eval_rand_freqs.to(device=coarse_img.device, dtype=torch.float32)
-            phases = self._eval_rand_phases.to(device=coarse_img.device, dtype=torch.float32)
-            raw = torch.sin(sig[:, None] * freqs[None, :] + phases[None, :]).abs() * 43758.5453
-            rand_scores = raw - torch.floor(raw)
-            return torch.topk(rand_scores, k=self.num_splits, dim=-1).indices
+        fixed_idx = getattr(self, "fixed_rand_splits", None)
+        if fixed_idx is None:
+            rand_gen = torch.Generator().manual_seed(getattr(self, "rand_split_seed", 0))
+            fixed_idx = (
+                torch.randperm(self.num_coarse, generator=rand_gen, dtype=torch.long)[: self.num_splits]
+                .sort()
+                .values
+            )
+        return fixed_idx.to(device=coarse_img.device, dtype=torch.long).unsqueeze(0).expand(B, -1)
 
     def forward(self, img: Tensor) -> TokenizerOutput:
         """Tokenize ``img`` ``(B, 3, H, W)`` into dense spatial tokens and arena geometry."""

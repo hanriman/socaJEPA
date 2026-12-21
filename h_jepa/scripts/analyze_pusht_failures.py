@@ -23,6 +23,7 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 from itertools import combinations
 from pathlib import Path
@@ -270,10 +271,11 @@ def _read_eval_policy(eval_dir: Path) -> tuple[str | None, str | None]:
 
 
 def _policy_stem_to_model(policy_stem: str, models: list[str]) -> str | None:
-    """Map a checkpoint stem (e.g. ``pusht_hjepa_l2_soca96_object``) to the requested arm."""
+    """Map a checkpoint stem (e.g. ``pusht_hjepa_l2_soca96_object``) to the requested arm exactly."""
     stem = str(policy_stem)
+    canonical = re.sub(r"(?:_epoch_\d+)?_object$", "", stem)
     for model in sorted(models, key=len, reverse=True):
-        if stem == model or stem.startswith(model + "_"):
+        if stem == model or canonical == model:
             return model
     return None
 

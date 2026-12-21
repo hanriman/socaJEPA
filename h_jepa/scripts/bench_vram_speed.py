@@ -83,17 +83,27 @@ def benchmark_config(
     steps: int,
     grad_ckpt: bool,
     device: torch.device,
+    pos_mode: str | None = None,
+    readout_mode: str | None = None,
 ) -> dict:
     _register_eval_resolver()
     cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
     with initialize_config_dir(version_base=None, config_dir=cfg_dir):
         cfg = compose(config_name=config_name)
 
+    enc = cfg.level1.encoder
+    is_fusion = "pixel_encoder" in enc and "encoder" in enc.pixel_encoder
+    vis_enc = enc.pixel_encoder.encoder if is_fusion else enc
     if grad_ckpt:
-        if cfg.level1.wm.get("use_proprio", False):
-            cfg.level1.encoder.pixel_encoder.encoder.gradient_checkpointing = True
-        else:
-            cfg.level1.encoder.gradient_checkpointing = True
+        vis_enc.gradient_checkpointing = True
+    is_soca = str(vis_enc.type).lower() == "socajepa"
+    if is_soca:
+        if pos_mode is not None:
+            vis_enc.pos_mode = pos_mode
+        if readout_mode is not None:
+            vis_enc.readout_mode = readout_mode
+    applied_pos_mode = str(vis_enc.get("pos_mode", "sr_rope")) if is_soca else None
+    applied_readout_mode = str(vis_enc.get("readout_mode", "cls")) if is_soca else None
 
     wm, losses = create_world_model(cfg)
     wm = wm.to(device)
@@ -149,6 +159,8 @@ def benchmark_config(
 
     result = {
         "config": config_name,
+        "pos_mode": applied_pos_mode,
+        "readout_mode": applied_readout_mode,
         "device": torch.cuda.get_device_name(device) if use_cuda else "cpu",
         "amp": amp,
         "batch_size": batch_size,
@@ -180,6 +192,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--grad-ckpt", action="store_true")
+    parser.add_argument("--pos-mode", choices=["sr_rope", "learned_quadtree"], default=None)
+    parser.add_argument("--readout-mode", choices=["cls", "attn_pool"], default=None)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
@@ -195,6 +209,8 @@ def main():
             steps=args.steps,
             grad_ckpt=args.grad_ckpt,
             device=device,
+            pos_mode=args.pos_mode,
+            readout_mode=args.readout_mode,
         )
         rows.append(row)
         print(

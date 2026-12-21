@@ -188,3 +188,45 @@ def test_checkpoint_mirroring_and_vram_callback_resume_merge(tmp_path):
     data = json.loads((eff_dir / "train_efficiency.json").read_text())
     assert [e["epoch"] for e in data["epochs"]] == [0, 2]
     assert data["epochs"][1]["epoch_sec"] > 0.0
+
+
+def test_run_paths_layout_and_resume_guardrail_isolation(tmp_path):
+    """Per-run outputs (including profiles & diagnostics) stay self-contained and never trip fresh guardrail."""
+    from scripts import run_paths
+
+    run_dir = run_paths.get_run_dir(tmp_path, "pusht", "pusht_hjepa_l2_soca96_learned_quadtree", 42)
+    assert run_dir == tmp_path / "ckpts" / "pusht" / "pusht_hjepa_l2_soca96_learned_quadtree" / "seed42"
+    run_out = run_paths.get_run_outputs_dir(tmp_path, "pusht", "pusht_hjepa_l2_soca96_learned_quadtree", 42, create=True)
+    assert run_out == run_dir / "outputs" and run_out.is_dir()
+    ood_dir = run_paths.get_run_ood_dir(tmp_path, "fourroom", "fourroom_hjepa_l2_soca96", 42, create=True)
+    assert ood_dir == tmp_path / "ckpts" / "fourroom" / "fourroom_hjepa_l2_soca96" / "seed42" / "outputs" / "ood"
+    diag_dir = run_paths.get_run_diagnostics_dir(tmp_path, "pusht", "pusht_hjepa_l2_soca96_learned_quadtree", 42, create=True)
+    assert diag_dir == run_out / "diagnostics" and diag_dir.is_dir()
+    env_diag = run_paths.get_env_diagnostics_dir(tmp_path, "pusht", create=True)
+    assert env_diag == tmp_path / "ckpts" / "pusht" / "_diagnostics" and env_diag.is_dir()
+
+    # Profile prefixes must not collide across pos_mode / readout_mode combinations.
+    prefixes = {
+        run_paths.get_profile_prefix("pusht", pos_mode=pm, readout_mode=rm)
+        for pm in (None, "sr_rope", "learned_quadtree")
+        for rm in (None, "cls", "attn_pool")
+    }
+    assert len(prefixes) == 4  # base (sr_rope+cls), learned_quadtree, attn_pool, learned_quadtree_attn_pool
+
+    # resolve_existing_artifact prefers primary over legacy fallback, falls back when primary is absent.
+    legacy = tmp_path / "outputs" / "xray.json"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text("{}")
+    primary = run_out / "xray.json"
+    assert run_paths.resolve_existing_artifact(primary, legacy) == legacy
+    primary.write_text('{"ok": true}')
+    assert run_paths.resolve_existing_artifact(primary, legacy) == primary
+
+    # Writing plots, profiles, and diagnostics under run_dir/outputs/ must NOT trigger resume guardrail in fresh mode.
+    (run_out / "train_dashboard.png").write_bytes(b"png")
+    (run_out / "profile_pusht_l4_learned_quadtree.json").write_text("[]")
+    (run_out / "xray_pusht_s42.json").write_text("{}")
+    (diag_dir / "deep_pusht_hjepa_l2_soca96_learned_quadtree_s42.json").write_text("{}")
+    cfg = compose_train_cfg("pusht_hjepa_l2_soca96", overrides=["level1.encoder.pos_mode=learned_quadtree"])
+    assert _find_existing_run_artifacts(run_dir) == []
+    assert validate_run_resume_state(run_dir, cfg, resume_mode="fresh")["mode"] == "fresh"

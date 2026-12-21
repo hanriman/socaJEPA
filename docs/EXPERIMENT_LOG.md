@@ -45,6 +45,13 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 - **`probe_deep.py` `_ridge_alpha_sweep` (in-fold vs. nested alpha selection):** Left untouched so new `learned_quadtree` deep-probe outputs remain 1:1 comparable with all previously logged Push-T probe tables; scores are read as relative diagnostics across arms rather than held-out generalization bounds.
 - **`SocaGazeGradNormCallback` pre/post-clip grad norm logging under `16-mixed`:** Diagnostic-only metric; all full Colab `L4` runs use `bf16-mixed` (no `GradScaler`), and training dynamics are unaffected.
 
+### 5. Follow-Up (`2026-12-22`) — Strictly Self-Contained Per-Run Outputs via `run_paths.py`
+- **Problem & reasoning:** Colab notebooks previously wrote dashboards, X-ray JSONs, split overlays, OOD curves, profiles, and diagnostics into a shared top-level `MyDrive/.../outputs/` folder, mixing artifacts across environments, arms, and seeds and complicating local per-run downloads.
+- **Fix:** Added zero-dependency [run_paths.py](../h_jepa/scripts/run_paths.py) as the single source of truth for Drive paths and wired all 9 Colab notebooks to keep **every run 100% self-contained** inside `ckpts/<env>/<model>/seed<seed>/outputs/` (zero writes to top-level `outputs/`):
+  - Train/eval artifacts (`*_train_dashboard.png`, `*_diagnostics_detail.png`, mode-scoped `profile_<env>_l4<arch_suffix>.*`, `xray_*.json`, `splits_*.png`, `*_gaze_heatmap.png`, `*_planning_breakdown.png`) write directly to `ckpts/<env>/<model>/seed<seed>/outputs/`.
+  - FourRoom OOD sweeps write to `.../outputs/ood/`, and per-model diagnostics (`smoke_deep_*`, `deep_*`, `epoch_*`) write to `.../outputs/diagnostics/`. Verified ignored by `_find_existing_run_artifacts` / `validate_run_resume_state(resume_mode="fresh")`.
+  - Only when `pusht_diagnostics.ipynb` aggregates multiple models together do `failures_s*.{json,csv}` and `diagnostics_summary_*.{md,json}` land in `ckpts/<env>/_diagnostics/` (for single-model runs they stay in `.../outputs/diagnostics/`). Eval/summary cells keep read-only legacy fallback via `resolve_existing_artifact`.
+
 ---
 
 ## 2026-12-20 — Kaggle `T4 x2` `sr_rope + attn_pool` Pilots: FourRoom Mini `92.0%` (`46/50`) & Push-T 10k `3 ep` `8.0%` (`4/50`)

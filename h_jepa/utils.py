@@ -386,6 +386,8 @@ def build_run_fingerprint(cfg) -> dict:
         "patch_size": int(cfg.patch_size),
         "encoder_type": str(cfg.level1.encoder.type),
         "encoder_mode": str(cfg.level1.encoder.get("mode", "uniform")),
+        "pos_mode": str(cfg.level1.encoder.get("pos_mode", "sr_rope")),
+        "readout_mode": str(cfg.level1.encoder.get("readout_mode", "cls")),
         "batch_size": int(cfg.loader.batch_size),
         "devices": str(cfg.trainer.devices),
         "precision": str(cfg.trainer.precision),
@@ -495,6 +497,15 @@ def validate_run_resume_state(
         meta = json.loads(meta_path.read_text())
         saved_fp = dict(meta["fingerprint"])
         saved_max_epochs = meta.get("max_epochs")
+        # Backfill pos_mode/readout_mode for legacy resume_meta.json files written before they were tracked.
+        if "pos_mode" not in saved_fp or "readout_mode" not in saved_fp:
+            if cfg_path.is_file():
+                saved_cfg_fp = build_run_fingerprint(OmegaConf.load(cfg_path))
+                saved_fp.setdefault("pos_mode", saved_cfg_fp["pos_mode"])
+                saved_fp.setdefault("readout_mode", saved_cfg_fp["readout_mode"])
+            else:
+                saved_fp.setdefault("pos_mode", "sr_rope")
+                saved_fp.setdefault("readout_mode", "cls")
     elif cfg_path.is_file():
         saved_cfg = OmegaConf.load(cfg_path)
         saved_fp = build_run_fingerprint(saved_cfg)

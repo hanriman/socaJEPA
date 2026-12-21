@@ -28,6 +28,9 @@ from utils import validate_run_resume_state
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fail-loud pre-flight resume & artifact guardrail.")
     parser.add_argument("--config-name", required=True, help="Hydra train config name (e.g. fourroom_hjepa_l2_soca96)")
+    parser.add_argument("--output-model-name", default=None, help="Optional output_model_name override")
+    parser.add_argument("--pos-mode", default=None, help="Optional level1.encoder.pos_mode override")
+    parser.add_argument("--readout-mode", default=None, help="Optional level1.encoder.readout_mode override")
     parser.add_argument("--resume-mode", required=True, help="Explicit mode: 'fresh' or 'resume'")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=None)
@@ -44,6 +47,12 @@ def main() -> None:
         f"seed={int(args.seed)}",
         f"resume_mode={args.resume_mode}",
     ]
+    if args.output_model_name is not None:
+        overrides.append(f"output_model_name={args.output_model_name}")
+    if args.pos_mode is not None:
+        overrides.append(f"level1.encoder.pos_mode={args.pos_mode}")
+    if args.readout_mode is not None:
+        overrides.append(f"level1.encoder.readout_mode={args.readout_mode}")
     if args.batch_size is not None:
         overrides.append(f"loader.batch_size={int(args.batch_size)}")
     if args.devices is not None:

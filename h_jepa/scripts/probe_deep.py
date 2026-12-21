@@ -55,10 +55,13 @@ PUSHT_ARENA_SIZE = 512.0
 POST_POOLED_SOURCES = (
     "token_mean_all",
     "token_mean_coarse",
+    "gaze_coarse_t1",
+    "gaze_plus_coarse_mean",
+    "gaze_coarse_topk",
     "block_coarse_mean",
     "block_fine_mean",
 )
-L2_POOLED_SOURCES = ("token_mean_all", "block_coarse_mean")
+L2_POOLED_SOURCES = ("token_mean_all", "gaze_coarse_t1", "gaze_plus_coarse_mean", "block_coarse_mean")
 DEFAULT_ALPHAS = [0.01, 0.1, 1.0, 10.0, 100.0, 1000.0]
 DEFAULT_NONLINEAR_FEATURES = [
     "cls_pre",
@@ -735,6 +738,8 @@ def _capture_features(
     def _tok_hook(module, inputs, output):
         if hasattr(output, "geom") and output.geom is not None:
             captured["geom"] = output.geom.detach()
+        if hasattr(output, "gaze_logits") and output.gaze_logits is not None:
+            captured["gaze_logits"] = output.gaze_logits.detach()
         if hasattr(output, "split_indices") and output.split_indices is not None:
             captured["split_indices"] = output.split_indices.detach()
 
@@ -810,6 +815,55 @@ def _capture_features(
                 _record("token_mean_coarse", c_mean)
                 _record("token_max_coarse", c_max)
                 pooled_batch["token_mean_coarse"] = c_mean
+
+                # Parameter-free gaze-guided coarse pooling readouts (SocaViT with gaze_head).
+                gaze_logits = captured.get("gaze_logits")
+                if gaze_logits is not None:
+                    gaze_logits = gaze_logits.to(device=device).float()
+                    n_gaze = int(gaze_logits.size(1))
+                    coarse_counts = coarse_mask.sum(dim=1)
+                    if bool(coarse_counts.eq(n_gaze).all()) and bool(coarse_mask[:, :n_gaze].all()):
+                        # QuadTree-B (Append): first 64 spatial tokens align 1:1 with gaze_logits.
+                        c_spatial = spatial[:, :n_gaze, :]
+                        for tau_tag, tau in (("t05", 0.5), ("t1", 1.0), ("t2", 2.0)):
+                            gw = torch.softmax(gaze_logits / tau, dim=-1).unsqueeze(-1)
+                            g_pool = (c_spatial * gw).sum(dim=1)
+                            feat_key = f"gaze_coarse_{tau_tag}"
+                            _record(feat_key, g_pool)
+                            if feat_key in POST_POOLED_SOURCES:
+                                pooled_batch[feat_key] = g_pool
+                            if tau_tag == "t1":
+                                g_blend = 0.5 * c_mean + 0.5 * g_pool
+                                _record("gaze_plus_coarse_mean", g_blend)
+                                pooled_batch["gaze_plus_coarse_mean"] = g_blend
+                        split_idx = captured.get("split_indices")
+                        if split_idx is not None:
+                            split_idx = split_idx.to(device=device).long()
+                            g_topk = c_spatial.gather(
+                                1, split_idx.unsqueeze(-1).expand(-1, -1, c_spatial.size(-1))
+                            ).mean(dim=1)
+                            _record("gaze_coarse_topk", g_topk)
+                            pooled_batch["gaze_coarse_topk"] = g_topk
+                    elif (split_idx_qa := captured.get("split_indices")) is not None:
+                        # QuadTree-A (Replace): gather unsplit coarse logits matching kept coarse tokens.
+                        split_idx_qa = split_idx_qa.to(device=device).long()
+                        keep = torch.ones((B, n_gaze), device=device, dtype=torch.bool)
+                        keep.scatter_(1, split_idx_qa, False)
+                        n_kept = int(keep.sum(dim=1)[0].item())
+                        if bool(coarse_counts.eq(n_kept).all()) and bool(coarse_mask[:, :n_kept].all()):
+                            c_spatial = spatial[:, :n_kept, :]
+                            g_kept = gaze_logits[keep].reshape(B, n_kept)
+                            for tau_tag, tau in (("t05", 0.5), ("t1", 1.0), ("t2", 2.0)):
+                                gw = torch.softmax(g_kept / tau, dim=-1).unsqueeze(-1)
+                                g_pool = (c_spatial * gw).sum(dim=1)
+                                feat_key = f"gaze_coarse_{tau_tag}"
+                                _record(feat_key, g_pool)
+                                if feat_key in POST_POOLED_SOURCES:
+                                    pooled_batch[feat_key] = g_pool
+                                if tau_tag == "t1":
+                                    g_blend = 0.5 * c_mean + 0.5 * g_pool
+                                    _record("gaze_plus_coarse_mean", g_blend)
+                                    pooled_batch["gaze_plus_coarse_mean"] = g_blend
             if fine_avail:
                 w = fine_mask.unsqueeze(-1).to(dtype=spatial.dtype)
                 f_mean = (spatial * w).sum(dim=1) / w.sum(dim=1).clamp(min=1.0)

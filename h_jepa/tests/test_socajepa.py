@@ -1172,6 +1172,54 @@ def test_resume_guardrail_strict_fresh_and_resume_validation(tmp_path):
         validate_run_resume_state(run_dir, cfg, resume_mode="resume")
 
 
+def test_resume_guardrail_pos_and_readout_mode_fingerprint(tmp_path):
+    """Resume fingerprint must reject pos_mode/readout_mode mismatches while supporting legacy meta."""
+    import json
+    from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf
+    from utils import RESUME_META_FILENAME, validate_run_resume_state, write_resume_metadata
+
+    if not OmegaConf.has_resolver("eval"):
+        OmegaConf.register_new_resolver("eval", eval)
+
+    cfg_dir = str((HJEPA_DIR / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg_sr = compose(
+            config_name="pusht_hjepa_l2_soca96",
+            overrides=["seed=42", "loader.batch_size=128", "trainer.precision=bf16-mixed", "level1.encoder.pos_mode=sr_rope", "level1.encoder.readout_mode=cls"],
+        )
+        cfg_lq = compose(
+            config_name="pusht_hjepa_l2_soca96",
+            overrides=["seed=42", "loader.batch_size=128", "trainer.precision=bf16-mixed", "level1.encoder.pos_mode=learned_quadtree", "level1.encoder.readout_mode=cls"],
+        )
+        cfg_ap = compose(
+            config_name="pusht_hjepa_l2_soca96",
+            overrides=["seed=42", "loader.batch_size=128", "trainer.precision=bf16-mixed", "level1.encoder.pos_mode=sr_rope", "level1.encoder.readout_mode=attn_pool"],
+        )
+
+    run_dir = tmp_path / "pusht_soca96" / "seed42"
+    write_resume_metadata(run_dir, cfg_sr)
+    torch.save({"stats": {}}, run_dir / "normalizer.pt")
+    resume_file = run_dir / "lightning_resume" / "last.ckpt"
+    resume_file.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"state_dict": {"w": torch.tensor(1.0)}, "optimizer_states": [{}], "epoch": 1, "global_step": 1000}, resume_file)
+
+    with pytest.raises(ValueError, match="pos_mode"):
+        validate_run_resume_state(run_dir, cfg_lq, resume_mode="resume")
+    with pytest.raises(ValueError, match="readout_mode"):
+        validate_run_resume_state(run_dir, cfg_ap, resume_mode="resume")
+
+    # Legacy resume_meta.json without pos_mode/readout_mode must backfill to sr_rope/cls.
+    meta_path = run_dir / RESUME_META_FILENAME
+    meta = json.loads(meta_path.read_text())
+    meta["fingerprint"].pop("pos_mode")
+    meta["fingerprint"].pop("readout_mode")
+    meta_path.write_text(json.dumps(meta))
+    assert validate_run_resume_state(run_dir, cfg_sr, resume_mode="resume")["fingerprint"]["pos_mode"] == "sr_rope"
+    with pytest.raises(ValueError, match="pos_mode"):
+        validate_run_resume_state(run_dir, cfg_lq, resume_mode="resume")
+
+
 def test_resume_guardrail_ddp_worker_rank_does_not_trip_fresh(tmp_path, monkeypatch):
     """Spawned DDP worker ranks (> 0) must not fail fresh check on rank 0's metadata."""
     from utils import is_global_zero_process, validate_run_resume_state, write_resume_metadata

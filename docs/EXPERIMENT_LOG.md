@@ -4,6 +4,39 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-23 — Full Push-T L4 `socaJEPA-96` (`learned_quadtree + cls`, Seed `42`): `36.0%` SR, `1.54×` Faster, `block_ori` Collapse Fixed
+
+### Run Configuration & Provenance
+- **Artifact:** `outputs/colab/pusht/pusht_hjepa_l2_soca96_learned_quadtree/seed42/` (self-contained `outputs/` & `outputs/diagnostics/` layout from `run_paths.py`).
+- **Config:** `pusht_hjepa_l2_soca96` + `pos_mode=learned_quadtree`, `readout_mode=cls`, `seed=42`, Colab `NVIDIA L4`, `bf16-mixed`, `bs=128`, `9 × 13,292 = 119,628` steps (`loader.num_workers=2`, `prefetch_factor=2`, `resume_every_n_steps=2000`).
+- **Eval parity:** `eval_l2_pymunk730` ran cleanly on `NVIDIA L4`, `torch==2.7.1+cu128`, `pymunk==7.3.0`, `stable-pretraining==0.1.7`, clean git `46414d3e879d4f0a5724964cbc7a2a8b056ae3f1`, checkpoint SHA-256 `835ac26ff068540254794b9e154b63c307c59796afee6328a5f21361236db772`.
+- **Resume telemetry verified:** Auto-resumed once mid-epoch during Epoch 6 (`3,044` resumed steps, `2,397.85 s`); `GpuVramAndThroughputCallback` cleanly preserved all 9 epochs `0..8` in `train_efficiency.json`.
+- **Local folder cleanup:** Swapped the two previously mismatched local `eval_l2_pymunk730` subdirectories (`pusht_hjepa_l2/seed42/eval_l2_pymunk730` ↔ `pusht_hjepa_l2_soca96/seed42/eval_l2_pymunk730`); verified `eval.py` / `planning_eval.py` has no code bug (`resolve_results_dir` always writes next to `cfg.policy`), and all 7 local Push-T eval directories now match their `eval_config.yaml` `policy:` stems.
+
+### Empirical Results (vs. Official `Uniform-256`, `socaJEPA-96 sr_rope`, & `Uniform-64`)
+- **Planning SR (`pymunk==7.3.0`, 50 fixed tasks):** **`36.0%` (`18/50`)**, mean steps-to-success `78.06`, eval `2,330.1 s` (`38.8 min`), solver `2,282.2 s` (`850` calls; L1 `606.9`, L2 `1,675.3`, `n_iters=32,903`).
+  - Paired exact McNemar (`n=50`): `Uniform-256` (`24/50`, `48.0%`) vs. `soca96_lq` (`18/50`): `both=12, only_U256=12, only_lq=6, p=0.2379`; `soca96_lq` vs. `soca96_sr_rope` (`17/50`, `34.0%`): `both=10, only_lq=8, only_sr=7, p=1.0000`; `soca96_lq` vs. `Uniform-64` (`16/50`, `32.0%`): `both=9, only_lq=9, only_u64=7, p=0.8036`.
+  - **Rotation bins:** `0–10°: 75.0% (3/4)`, `10–30°: 40.0% (2/5)`, `30–60°: 37.5% (3/8)`, `60–180°: 30.3% (10/33)` (up from `21.2%` `sr_rope` and `15.2%` `Uniform-64`); rotation Pearson `r=-0.3047 (p=0.0314)`, Spearman `rho=-0.3046 (p=0.0315)`, MW `p=0.0338` (weakened from `sr_rope`'s `r=-0.4337, p=0.0017`).
+- **Hardware efficiency (`L4 bf16-mixed bs=128`):** **`439.7–441.4 ms/step`** (`12,197–12,819 s/epoch`, **`1.54×` faster than `sr_rope`'s `676.0 ms/step`** and nearly matching `Uniform-64`'s `419.4 ms/step`); peak VRAM **`8.449 / 8.977 GB`** (`-0.70 GB` vs. `sr_rope`, **`-55.6%` alloc vs. `Uniform-256` profile `19.04 GB`**).
+- **Val curve (`validate/*_epoch`, ep `0 → 8`):** total loss `0.9050 → 0.7597 → 0.7347 → 0.7225 → 0.7250 → 0.7101 → 0.7169 → 0.7056 → 0.6979` (better than `sr_rope` ep 8 `0.7040`); `erank(H) 59.7 → 78.2`, `erank(Z) 60.9 → 80.0`, `f_H 0.616 → 0.759`.
+- **X-ray (`512` frames):** `status="N"` (`erank 87.87 / 91.50`, `f_H=0.7697`, `cos_H=0.2270`, `cos_Z=0.0111`, `h3_ste_grad_norm=3.474e-4`); `agent_xy 0.900 / 0.836`, `block_xy 0.785 / 0.701`, **`block_ori 0.583 / 0.358`** (`pre/post` — massive recovery from `sr_rope`'s `0.071 / -1.275`, matching `Uniform-256`'s `post = 0.353`).
+- **Deep probe (`2,514` frames, `frameskip=1`):**
+  - `block_ori` best Ridge (`α`): `cls_pre 0.648 (19.8°)`, `cls_post 0.481 (23.9°)`, `l2_embed 0.301 (32.7°)` (vs. `sr_rope`: `0.328 / 0.077 / -0.299`), `block_coarse_mean 0.757 (14.2°)` > `block_fine_mean 0.612 (21.4°)`.
+  - `block_xy`: `cls_post 0.690` and `l2_embed 0.708` **beat `Uniform-256`** (`0.574 / 0.564`).
+  - `agent_xy`: `token_mean_coarse_post = 0.995`.
+  - `[CLS]` final-4 attention: `agent = 0.346`, `block = 0.268`, `background = 0.419` (down from `0.593` `sr_rope` and `0.591` `U-256`), `coarse = 0.760`, `fine = 0.185`, `self = 0.055`.
+  - Live split recall (`m=8`): eval `agent 100% / 100%`, `block exact 64.0% / r1 95.5%`; train top-6 `block 53.4% / 93.3%`, full top-8 `54.8% / 95.7%`.
+  - Epoch sweep (`1, 3, 5, 7, 9`, `frameskip=5`): `block_ori` `cls_post` `-0.632 → -0.929 → 0.200 → 0.326 → 0.358` (MAE `51.6° → 25.7°`) and `l2_embed` `-0.026 → 0.157 → 0.227 → 0.276 → 0.283`, still climbing gently at ep 9 while `block_coarse_mean` plateaued around ep 5–7 (`0.740 → 0.758 → 0.759`).
+
+### Key Takeaway & Next
+- **`learned_quadtree` is a decisive upgrade over `sr_rope` on Push-T** (`block_ori` `cls_pre/cls_post/l2` up `+0.320/+0.404/+0.600`, `block_xy` `l2` beats `Uniform-256`, `60–180°` SR `21.2% → 30.3%`, `1.54×` faster, `-0.70 GB` VRAM).
+- **Decision — retire `sr_rope` (and `attn_pool`) from new training runs:** On matched Push-T comparisons, `sr_rope` showed no planning advantage over `learned_quadtree` (`34%` vs. `36%`, `p = 1.000`; 10k 3-ep `8%` vs. `16%`, `p = 0.289`) while running `1.54×` slower and matching `HFViT` less closely (official `Uniform-256` uses learned positional embeddings with no RoPE). Note nuance: inside spatial tokens bypassing `[CLS]`, `sr_rope` retained slightly higher `block_coarse_mean` `block_ori` (`0.837` vs. `0.757`) and live exact block recall (`70.8%` vs. `64.0%`). `pos_mode="sr_rope"` remains in code strictly for backward-compatible loading of existing checkpoints and as the completed Push-T ablation; all new main-matrix runs standardize on **`learned_quadtree + cls`**.
+- **Open scientific question — `socaJEPA-96` vs. `Uniform-64`:** Headline 50-task SR has not yet separated `socaJEPA-96` from `Uniform-64` on FourRoom (`90%` vs. `94%`, `sr_rope`) or Push-T (`36%` vs. `32%` `sr_rope`, `p = 0.804`; though `60–180°` rotations are `30.3%` vs. `15.2%`). Because `Uniform-64` has not yet been trained with `learned_quadtree`, a matched **`Uniform-64 + learned_quadtree`** Push-T run (plus FourRoom OOD `d=0..5` and Cube, where coarse `28×28` patches are genuinely challenged) is needed to cleanly isolate the value of `+32` active fine tokens.
+- **Why not jump straight to larger `m` (`num_splits`)?** Even under `learned_quadtree`, `block_coarse_mean` (`0.757`) still exceeds `block_fine_mean` (`0.612`) on `block_ori`, and `[CLS]` still allocates `76.0%` of attention to coarse tokens vs. `18.5%` to fine tokens (despite fine tokens being `33%` of the sequence). Split count (`m=8`) is not the main bottleneck; run a quick zero-training frozen probe sweep (`m=8,12,16,24`) only if testing token budget directly.
+- **Next:** Confirm **FourRoom `seed=42`** under `learned_quadtree + cls` (`soca96`, fixed-seed `rand96`, `uniform64`) and run **Push-T `Uniform-64 + learned_quadtree`** (`seed=42`) / **FourRoom OOD `d=0..5`** (zero training) before scaling ablations or seeds `43/44`.
+
+---
+
 ## 2026-12-21 — Full Repo Audit, Fixed-Seed `Random-Split-96`, Official H-JEPA Parity, `learned_quadtree` Defaults & Modular Test Redesign
 
 ### 1. Research-Validity & Engineering Audit Fixes (with Reasoning)

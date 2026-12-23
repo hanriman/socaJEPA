@@ -31,7 +31,8 @@ Compiled empirical results across all Research Questions (**RQ1–RQ4**) and Sta
 | | `Uniform-64` *(Coarse Floor)* | `64` | `94.0%` (`47/50`) | *n/a* | *n/a* | — | — |
 | | `Random-Split-96` *(Control)* | `96` | `0.0%` (`0/50`) *††* | *n/a* | *n/a* | — | — |
 | **Push-T** *(`9 ep`, `224×224`)* | `Uniform-256` *(Official HF)* | `256` | **`48.0%`** (`24/50`, `pymunk 7.3.0`; `34.0%` pre-pin) | — | — | — | `45.3 ± 1.3%` |
-| | **`socaJEPA-96`** *(Proposed)* | `96` | **`34.0%`** (`17/50`, `pymunk 7.3.0`; `28.0%`‡ pre-pin) | — | — | — | — |
+| | **`socaJEPA-96` (`learned_quadtree`)** *(Default)* | `96` | **`36.0%`** (`18/50`, `pymunk 7.3.0`, `cu128`) | — | — | — | — |
+| | `socaJEPA-96` (`sr_rope`) *(Legacy)* | `96` | `34.0%` (`17/50`, `pymunk 7.3.0`; `28.0%`‡ pre-pin) | *n/a* | *n/a* | — | — |
 | | `Uniform-64` *(Coarse Floor)* | `64` | **`32.0%`** (`16/50`, `pymunk 7.3.0`; `24.0%`‡ pre-pin) | *n/a* | *n/a* | — | — |
 | | `Random-Split-96` *(Control)* | `96` | — | *n/a* | *n/a* | — | — |
 | **OGBench Cube** *(`8 ep`, `224×224`)* | `Uniform-256` *(Official HF)* | `256` | — | — | — | — | `47.3 ± 2.7%` |
@@ -60,13 +61,14 @@ Compiled empirical results across all Research Questions (**RQ1–RQ4**) and Sta
 | **FourRoom `socaJEPA-96`** | `7 × 7,150` (`50,050`) | `5,061–5,082` | `662.7–664.1` | `9.158` / `9.629` | **`4,031.7` (`67.2m`)** | **`3,901.9`** *(`2,050` calls; L1: `1,042.7`, L2: `2,859.2`)* | `171.64` (`45/50`) |
 | **FourRoom `Uniform-64`** | `7 × 7,150` (`50,050`) | `3,243–3,315` | `409.5–413.8` | `6.065` / `6.504` | `4,021.7` (`67.0m`) | `3,896.3` *(`2,050` calls; L1: `1,044.7`, L2: `2,851.6`)* | `164.32` (`47/50`) |
 | **FourRoom `Random-Split-96`** | `7 × 7,150` (`50,050`) | `4,842–4,873` | `630.3–631.5` | `8.519` / `9.002` | `3,654.3` (`60.9m`) | `3,527.3` *(`2,050` calls; L1: `1,002.5`, L2: `2,524.8`)* | `—` (`0/50`) |
-| **Push-T `Uniform-256`** *(Official)* | — *(HF download)* | — | — | — | `2,236.8` (`37.3m`, `pymunk 7.3.0`) / `2,109.0` *(pre)* | `2,062.4` *(pre)* | `73.00` (`24/50`, `pymunk 7.3.0`) |
-| **Push-T `socaJEPA-96`** | `9 × 13,292` (`119,628`) | `14,052–17,693` † | `676.0` | `9.144` / `9.602` | `2,173.5` (`36.2m`, `pymunk 7.3.0`) / `2,138.6` *(pre)* | `2,086.9` *(pre)* | `70.41` (`17/50`, `pymunk 7.3.0`) |
-| **Push-T `Uniform-64`** | `9 × 13,292` (`119,628`) | `13,037–16,690` † | `419.4` | `6.129` / `6.578` | `2,206.6` (`36.8m`, `pymunk 7.3.0`) / `2,298.1` *(pre)* | `2,244.3` *(pre)* | `75.63` (`16/50`, `pymunk 7.3.0`) |
+| **Push-T `Uniform-256`** *(Official)* | — *(HF download)* | — | — | — | `2,236.8` (`37.3m`, `pymunk 7.3.0`) / `2,109.0` *(pre)* | `2,187.2` *(`850` calls; L1: `662.8`, L2: `1,524.4`)* | `73.00` (`24/50`, `pymunk 7.3.0`) |
+| **Push-T `socaJEPA-96` (`learned_quadtree`)** | `9 × 13,292` (`119,628`) | **`12,197–12,819`** † | **`439.7–441.4`** | **`8.449` / `8.977`** | `2,330.1` (`38.8m`, `pymunk 7.3.0`) | `2,282.2` *(`850` calls; L1: `606.9`, L2: `1,675.3`)* | `78.06` (`18/50`, `pymunk 7.3.0`) |
+| **Push-T `socaJEPA-96` (`sr_rope`)** | `9 × 13,292` (`119,628`) | `14,052–17,693` † | `676.0` | `9.144` / `9.602` | `2,173.5` (`36.2m`, `pymunk 7.3.0`) / `2,138.6` *(pre)* | `2,120.7` *(`850` calls; L1: `585.2`, L2: `1,535.5`)* | `70.41` (`17/50`, `pymunk 7.3.0`) |
+| **Push-T `Uniform-64`** | `9 × 13,292` (`119,628`) | `13,037–16,690` † | `419.4` | `6.129` / `6.578` | `2,206.6` (`36.8m`, `pymunk 7.3.0`) / `2,298.1` *(pre)* | `2,156.3` *(`850` calls; L1: `607.0`, L2: `1,549.3`)* | `75.63` (`16/50`, `pymunk 7.3.0`) |
 
-*† Push-T epoch-time ranges are stitched from notebook outputs and resumed telemetry: `train_efficiency.json` was overwritten when each run auto-resumed mid-epoch (it retains only epochs 5–8, with epoch 5 `epoch_sec = 0`; pre-resume epochs 0–3 for `socaJEPA-96` and 0–4 for `Uniform-64` are in notebook output; epochs 4–5 were split across resumes). Both arms reached the full nominal `119,628` steps and emitted the standard “dataloader is not resumable” warning on resume. Push-T matched-batch profile (`profile_pusht_l4.json`, `L4 bf16 bs=128`): `Uniform-256` `19.037` GB alloc / `19.416` GB res / `881.1` ms; `socaJEPA-96` `9.232` GB / `9.695` GB / `625.6` ms (`1.2311` GFLOPs); `Uniform-64` `6.381` GB / `6.814` GB / `377.1` ms (`0.7451` GFLOPs). Planner solver wall-clock is not a clean model-speed measure because total optimizer iterations differ (`31,741` / `31,326` / `32,448`).*
+*† Push-T `learned_quadtree` telemetry retains all 9 epochs `0..8` cleanly (resumed mid-epoch 6: `3,044` steps, `2,397.85 s`); range above covers the 8 full epochs (`13,292` steps each). Earlier `sr_rope`/`Uniform-64` epoch-time ranges were stitched from notebook outputs and resumed telemetry before the `2026-12-21` callback fix. Push-T matched-batch profile (`profile_pusht_l4.json`, `L4 bf16 bs=128`, `sr_rope` base): `Uniform-256` `19.037` GB alloc / `19.416` GB res / `881.1` ms; `socaJEPA-96` `9.232` GB / `9.695` GB / `625.6` ms (`1.2311` GFLOPs); `Uniform-64` `6.381` GB / `6.814` GB / `377.1` ms (`0.7451` GFLOPs). Planner solver wall-clock varies with total optimizer iterations (`32,018` / `32,903` / `31,095` / `32,171`).*
 
-*‡ Push-T seed-42 paired comparisons on the same 50 tasks: all pairwise differences are statistically indistinguishable (exact McNemar: `Uniform-256` vs `socaJEPA-96` `p = 0.607`; `Uniform-256` vs `Uniform-64` `p = 0.267`; `socaJEPA-96` vs `Uniform-64` `p = 0.754`).*
+*‡ Push-T seed-42 paired comparisons on the same 50 tasks (`pymunk==7.3.0`): all pairwise differences are statistically indistinguishable (exact McNemar: `Uniform-256` vs `soca96_lq` **`p = 0.2379`**; `Uniform-256` vs `soca96_sr_rope` `p = 0.1185`; `Uniform-256` vs `Uniform-64` `p = 0.1153`; `soca96_lq` vs `soca96_sr_rope` `p = 1.0000`; `soca96_lq` vs `Uniform-64` `p = 0.8036`; `soca96_sr_rope` vs `Uniform-64` `p = 1.0000`).*
 
 *†† Legacy control note (`2026-12-21` audit): The logged FourRoom `Random-Split-96` (`0.0%`, `xy R² = -0.149`) run used the old per-frame stochastic split, which collapsed under a `SIGReg` mask-jitter shortcut (`fit/pred_loss_level1` rose `0.358 → 0.594` while `erank(Z) = 122.5`). It has been replaced by a single clean seed-deterministic fixed 8-cell `random_split` (persisted inside the checkpoint buffer `fixed_rand_splits`) and will be re-run under `pos_mode = "learned_quadtree"`.*
 
@@ -103,7 +105,8 @@ All rows use `Kaggle T4 x2 DDP` (`seed=42`, `16-mixed`, `bs=64×2=128`, `sync_ba
 | *FourRoom Mini `socaJEPA-96+learned_quadtree` (`s42`, T4 x2, 5 ep, 1M)* | `2,430` | `"O"` | `55.96` / `82.42` | `0.1295` | `0.8707` / `0.0058` | `0.9883` / `0.9842` | `-0.7885` / `-1.0466` |
 | *FourRoom Mini `socaJEPA-96` (`sr_rope+attn_pool`, `s42`, T4 x2, 5 ep, 1M)* | `2,430` | `"O"` | `30.27` / `68.13` | `0.1954` | `0.8055` / `0.0083` | `0.9819` / `0.9765` | `-0.4231` / `-1.8911` |
 | **Push-T `Uniform-256` (`s42`, L4)** | `512` | `"N"` | `81.27` / `88.29` | `0.7305` | `0.2661` / `0.0124` | `agent_xy: 0.875 / 0.719` | `block_xy: 0.835 / 0.580` · `ori: 0.860 / 0.353` |
-| **Push-T `socaJEPA-96` (`s42`, L4, 9 ep)** | `512` | `"N"` | `88.96` / `92.79` | `0.7647` | `0.2320` / `0.0095` | `agent_xy: 0.907 / 0.747` | `block_xy: 0.729 / 0.141` · `ori: 0.071 / -1.275` |
+| **Push-T `socaJEPA-96` (`learned_quadtree`, `s42`, L4, 9 ep)** | `512` | `"N"` | `87.87` / `91.50` | `0.7697` | `0.2270` / `0.0111` | `agent_xy: 0.900 / 0.836` | **`block_xy: 0.785 / 0.701` · `ori: 0.583 / 0.358`** |
+| **Push-T `socaJEPA-96` (`sr_rope`, `s42`, L4, 9 ep)** | `512` | `"N"` | `88.96` / `92.79` | `0.7647` | `0.2320` / `0.0095` | `agent_xy: 0.907 / 0.747` | `block_xy: 0.729 / 0.141` · `ori: 0.071 / -1.275` |
 | **Push-T `Uniform-64` (`s42`, L4, 9 ep)** | `512` | `"N"` | `88.54` / `91.04` | `0.7585` | `0.2381` / `0.0094` | `agent_xy: 0.920 / 0.837` | `block_xy: 0.764 / 0.463` · `ori: 0.295 / -0.449` |
 | *Push-T 10k `socaJEPA-96+learned_quadtree` (`s42`, T4 x2, 3 ep)* | `512` | `"N"` | `67.52` / `66.50` | `0.6923` | `0.3051` / `0.0101` | `agent_xy: 0.930 / 0.928` | `block_xy: 0.789 / 0.681` · `ori: -0.324 / -0.676` |
 | *Push-T 10k `socaJEPA-96` (`sr_rope`, `s42`, T4 x2, 3 ep)* | `512` | `"O"` | `57.14` / `68.17` | `0.2580` | `0.7412` / `0.0096` | `agent_xy: 0.957 / 0.944` | `block_xy: 0.713 / 0.583` · `ori: -0.854 / -0.996` |
@@ -120,31 +123,36 @@ All rows use `Kaggle T4 x2 DDP` (`seed=42`, `16-mixed`, `bs=64×2=128`, `sync_ba
 | *FourRoom Mini Smoke (`s42`, T4 x2, 250k, 3 ep)* | `100.0%` / `100.0%` | `93.5%` / `94.9%` | `0.71` / `0.61` | `0.67%` | `5.4%` | `4.212e-5` |
 | *FourRoom Mini `socaJEPA-96+learned_quadtree` (`s42`, T4 x2, 5 ep, 1M)* | `100.0%` / `100.0%` | `94.7%` / `96.0%` | `0.63` / `0.57` | `0.50%` | `4.0%` | `3.336e-6` |
 | *FourRoom Mini `socaJEPA-96` (`sr_rope+attn_pool`, `s42`, T4 x2, 5 ep, 1M)* | `100.0%` / `100.0%` | `94.7%` / `95.9%` | `0.67` / `0.59` | `3.66%` | `29.3%` | `3.558e-5` |
-| **Push-T `socaJEPA-96` (`s42`, L4, 9 ep)** | **`100.0%` / `100.0%`** | `97.9%` / `95.7%` | `1.30` / `1.39` | *n/a* | *n/a* | `5.343e-4` |
+| **Push-T `socaJEPA-96` (`learned_quadtree`, `s42`, L4, 9 ep)** | **`100.0%` / `100.0%`** | `97.8%` / `97.3%` | `1.21` / `1.07` | *n/a* | *n/a* | `3.474e-4` |
+| **Push-T `socaJEPA-96` (`sr_rope`, `s42`, L4, 9 ep)** | **`100.0%` / `100.0%`** | `97.9%` / `95.7%` | `1.30` / `1.39` | *n/a* | *n/a* | `5.343e-4` |
 | *Push-T 10k `socaJEPA-96+learned_quadtree` (`s42`, T4 x2, 3 ep)* | `100.0%` / `100.0%` | `94.7%` / `95.5%` | `1.27` / `1.08` | *n/a* | *n/a* | `6.148e-5` |
 | *Push-T 10k `socaJEPA-96` (`sr_rope`, `s42`, T4 x2, 3 ep)* | `100.0%` / `100.0%` | `97.0%` / `94.5%` | `1.24` / `1.22` | *n/a* | *n/a* | `8.936e-5` |
 | *Push-T 10k `socaJEPA-96` (`sr_rope+attn_pool`, `s42`, T4 x2, 3 ep)* | `100.0%` / `100.0%` | `97.3%` / `94.9%` | `1.27` / `1.47` | *n/a* | *n/a* | `5.828e-4` |
 | *Push-T 10k `Uniform-64+learned_quadtree` (`s42`, T4 x2, 3 ep)* | — | — | — | *n/a* | *n/a* | — |
 
-*Push-T `socaJEPA-96` (L4 9 ep) block recall: live exact `70.7%` / r1 `95.9%`; goal exact `100.0%` / r1 `100.0%`. Push-T 10k `3 ep` pilots: `socaJEPA-96+learned_quadtree` live exact `49.2%` / r1 `93.2%` (goal `90.5%` / `100.0%`; 512-frame X-ray) and split recall eval `48.4%` / r1 `93.5%` (2,514 frames); `socaJEPA-96` (`sr_rope+cls`) live exact `62.5%` / r1 `95.5%` (goal `81.0%` / `100.0%`) and split recall eval `61.7%` / r1 `95.1%`; `socaJEPA-96` (`sr_rope+attn_pool`) live exact `62.1%` / r1 `94.0%` (goal `100.0%` / `100.0%`; 512-frame X-ray) and split recall eval `62.1%` / r1 `94.4%` (2,514 frames). FourRoom mini `sr_rope+attn_pool` distractor split `3.66%` (chance `1.56%`) and distractor recall any `29.3%` are elevated vs. the `learned_quadtree` mini (`0.50%` / `4.0%`) and Stage-0 `socaJEPA-96` (`1.54%` / `12.3%`) despite `92.0%` planning SR. Push-T `Uniform-64` arms (L4 9 ep and T4 3 ep) have no gaze head (gaze and H3 STE diagnostics are `n/a`); Push-T `Uniform-256` is the downloaded official checkpoint with no gaze head. The Push-T 10k `3 ep` arms are preliminary pilots, not main-table evidence.*
+*Push-T `socaJEPA-96` (`learned_quadtree`, L4 9 ep) block recall: live exact `63.7%` / r1 `95.3%`; goal exact `100.0%` / r1 `100.0%` (512-frame X-ray). Push-T `socaJEPA-96` (`sr_rope`, L4 9 ep) block recall: live exact `70.7%` / r1 `95.9%`; goal exact `100.0%` / r1 `100.0%`. Push-T 10k `3 ep` pilots: `socaJEPA-96+learned_quadtree` live exact `49.2%` / r1 `93.2%` (goal `90.5%` / `100.0%`; 512-frame X-ray) and split recall eval `48.4%` / r1 `93.5%` (2,514 frames); `socaJEPA-96` (`sr_rope+cls`) live exact `62.5%` / r1 `95.5%` (goal `81.0%` / `100.0%`) and split recall eval `61.7%` / r1 `95.1%`; `socaJEPA-96` (`sr_rope+attn_pool`) live exact `62.1%` / r1 `94.0%` (goal `100.0%` / `100.0%`; 512-frame X-ray) and split recall eval `62.1%` / r1 `94.4%` (2,514 frames). FourRoom mini `sr_rope+attn_pool` distractor split `3.66%` (chance `1.56%`) and distractor recall any `29.3%` are elevated vs. the `learned_quadtree` mini (`0.50%` / `4.0%`) and Stage-0 `socaJEPA-96` (`1.54%` / `12.3%`) despite `92.0%` planning SR. Push-T `Uniform-64` arms (L4 9 ep and T4 3 ep) have no gaze head (gaze and H3 STE diagnostics are `n/a`); Push-T `Uniform-256` is the downloaded official checkpoint with no gaze head. The Push-T 10k `3 ep` arms are preliminary pilots, not main-table evidence.*
 
 ### 4.3 Push-T Seed-42 Diagnostic Flag (Block-Pose Probing, Pooling Bottleneck & Baseline Gap)
 
-All deep-probe numbers below are zero-training read-only probes on the saved seed-42 checkpoints over the full val set (`2,514` frames, `21` episodes, `frameskip=1`; GroupKFold-5 episode-disjoint; Ridge alpha sweep `[0.01 … 1000]` with best-R² reporting). `Uniform-256` is the official HF checkpoint; `socaJEPA-96` and `Uniform-64` are the scratch-trained L4 runs. Failure analysis uses the pinned `eval_l2_pymunk730` metrics (`pymunk==7.3.0`) with model-to-directory resolution via `eval_config.yaml` `policy:` stems (`--eval-subdir eval_l2_pymunk730 --resolve-by-policy`). *(In the saved `outputs/colab/pusht/` folders, `pusht_hjepa_l2_soca96/seed42/eval_l2_pymunk730` holds the `Uniform-256` `48.0%` run and `pusht_hjepa_l2/seed42/eval_l2_pymunk730` holds the `socaJEPA-96` `34.0%` run per each `eval_config.yaml`'s `policy:` field.)*
+All deep-probe numbers below are zero-training read-only probes on the saved seed-42 checkpoints over the full val set (`2,514` frames, `21` episodes, `frameskip=1`; GroupKFold-5 episode-disjoint; Ridge alpha sweep `[0.01 … 1000]` with best-R² reporting). `Uniform-256` is the official HF checkpoint; `socaJEPA-96` (`learned_quadtree` and `sr_rope`) and `Uniform-64` are the scratch-trained L4 runs. Failure analysis uses the pinned `eval_l2_pymunk730` metrics (`pymunk==7.3.0`) with `--eval-subdir eval_l2_pymunk730 --resolve-by-policy`. *(All 7 local `outputs/colab/pusht/` eval directories now match their `eval_config.yaml` `policy:` stems after swapping back the two previously mismatched `eval_l2_pymunk730` folders on `2026-12-23`.)*
 
 #### 4.3.1 Pinned Planning SR & Failure Geometry (`pymunk==7.3.0`, 50 fixed tasks)
 
 | Arm | Planning SR | Policy stem (`policy:` in eval config) | Rotation `0–10°` | `10–30°` | `30–60°` | `60–180°` | Rotation Pearson `r` (`p`) | Rotation Spearman `ρ` (`p`) | Rotation MW `p` | Block-translation `r` (`p`) | Block-translation MW `p` |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`Uniform-256`** *(official)* | **`48.0%` (`24/50`)** | `pusht_hjepa_l2_object` | `25.0%` (`1/4`) | `60.0%` (`3/5`) | `62.5%` (`5/8`) | `45.45%` (`15/33`) | `-0.0304` (`0.8339`) | `-0.0222` (`0.8784`) | `0.8842` | `-0.2378` (`0.0964`) | `0.1710` |
-| **`socaJEPA-96`** | **`34.0%` (`17/50`)** | `pusht_hjepa_l2_soca96_object` | `75.0%` (`3/4`) | `80.0%` (`4/5`) | `37.5%` (`3/8`) | `21.21%` (`7/33`) | **`-0.4337` (`0.0017`)** | **`-0.4520` (`0.0010`)** | **`0.0016`** | **`-0.3905` (`0.0051`)** | **`0.0065`** |
-| **`Uniform-64`** | **`32.0%` (`16/50`)** | `pusht_hjepa_l2_uniform64_object` | `50.0%` (`2/4`) | `80.0%` (`4/5`) | `62.5%` (`5/8`) | `15.15%` (`5/33`) | **`-0.4578` (`0.0008`)** | **`-0.4472` (`0.0011`)** | **`0.0018`** | **`-0.3240` (`0.0217`)** | **`0.0234`** |
+| **`socaJEPA-96` (`learned_quadtree`)** | **`36.0%` (`18/50`)** | `pusht_hjepa_l2_soca96_learned_quadtree_object` | `75.0%` (`3/4`) | `40.0%` (`2/5`) | `37.5%` (`3/8`) | **`30.30%` (`10/33`)** | `-0.3047` (`0.0314`) | `-0.3046` (`0.0315`) | `0.0338` | `-0.3579` (`0.0107`) | `0.0322` |
+| **`socaJEPA-96` (`sr_rope`)** | `34.0%` (`17/50`) | `pusht_hjepa_l2_soca96_object` | `75.0%` (`3/4`) | `80.0%` (`4/5`) | `37.5%` (`3/8`) | `21.21%` (`7/33`) | **`-0.4337` (`0.0017`)** | **`-0.4520` (`0.0010`)** | **`0.0016`** | **`-0.3905` (`0.0051`)** | **`0.0065`** |
+| **`Uniform-64`** | `32.0%` (`16/50`) | `pusht_hjepa_l2_uniform64_object` | `50.0%` (`2/4`) | `80.0%` (`4/5`) | `62.5%` (`5/8`) | `15.15%` (`5/33`) | **`-0.4578` (`0.0008`)** | **`-0.4472` (`0.0011`)** | **`0.0018`** | **`-0.3240` (`0.0217`)** | **`0.0234`** |
 
-- **Correlations under pinned eval:** Under `pymunk 7.3.0`, both scratch-trained arms retain a strong negative dependence on required T-block rotation and block translation, while `Uniform-256` shows no statistically significant geometry dependence. Under `pymunk 7.3.0`, `socaJEPA-96` (`34.0%`) is essentially tied with `Uniform-64` (`32.0%`, `+1` task) and trails `Uniform-256` (`48.0%`) by `14.0%`; the baseline gap was a contact-dynamics artifact of unpinned `pymunk 7.4.0`.
+- **Correlations under pinned eval:** Under `pymunk 7.3.0`, switching `socaJEPA-96` to `learned_quadtree` raises hard-rotation (`60–180°`) success from `21.2%` (`7/33`) → **`30.3%` (`10/33`)** (double `Uniform-64`'s `15.2%`) and weakens the rotation penalty (`r = -0.434, p = 0.0017` → `r = -0.305, p = 0.0314`). All pairwise SR differences remain statistically indistinguishable at `n = 50` (exact McNemar: `U-256` vs `soca96_lq` `p = 0.2379`; `soca96_lq` vs `soca96_sr` `p = 1.0000`; `soca96_lq` vs `U-64` `p = 0.8036`).
 - **Discordant-task geometry (`only-A success` vs `only-B success`, mean required rotation° / block translation):**
-  - `Uniform-256` vs `socaJEPA-96`: both success `13`, both fail `22`, only `Uniform-256` `11` (`110.35°` / `88.07`), only `socaJEPA-96` `4` (`33.93°` / `49.37`).
+  - `Uniform-256` vs `soca96_lq`: both success `12`, both fail `20`, only `Uniform-256` `12` (`95.44°` / `82.08`), only `soca96_lq` `6` (`50.36°` / `55.60`).
+  - `soca96_sr` vs `soca96_lq`: both success `10`, both fail `25`, only `soca96_sr` `7` (`73.42°` / `55.55`), only `soca96_lq` `8` (`93.61°` / `63.60`).
+  - `soca96_lq` vs `Uniform-64`: both success `9`, both fail `25`, only `soca96_lq` `9` (`92.68°` / `71.95`), only `Uniform-64` `7` (`70.48°` / `75.83`).
+  - `Uniform-256` vs `soca96_sr`: both success `13`, both fail `22`, only `Uniform-256` `11` (`110.35°` / `88.07`), only `soca96_sr` `4` (`33.93°` / `49.37`).
   - `Uniform-256` vs `Uniform-64`: both success `10`, both fail `20`, only `Uniform-256` `14` (`109.42°` / `90.79`), only `Uniform-64` `6` (`57.99°` / `83.82`).
-  - `socaJEPA-96` vs `Uniform-64`: both success `10`, both fail `27`, only `socaJEPA-96` `7` (`80.24°` / `72.13`), only `Uniform-64` `6` (`75.98°` / `84.69`).
+  - `soca96_sr` vs `Uniform-64`: both success `10`, both fail `27`, only `soca96_sr` `7` (`80.24°` / `72.13`), only `Uniform-64` `6` (`75.98°` / `84.69`).
 
 #### 4.3.2 Ridge Probing $R^2$ — All Pooled / Projector / Aligned / L2 Features
 
@@ -275,12 +283,13 @@ Features: `*_post` are L1 `[CLS]` or pooled spatial tokens after the frozen Leve
 
 #### 4.3.4 Final-4-Layer `[CLS]` Attention Mass Breakdown (`radius = 0.25`, `2,514` frames)
 
-Layers are `[8, 9, 10, 11]` on all three encoders. `overlap` = tokens within radius of both agent and block; `spatial_total = 1 - cls_self`.
+Layers are `[8, 9, 10, 11]` on all four encoders. `overlap` = tokens within radius of both agent and block; `spatial_total = 1 - cls_self`.
 
 | Arm | self | agent | block | background | overlap | spatial | coarse | fine |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Uniform-256 | 0.0090 | 0.2219 | 0.2349 | 0.5906 | 0.0564 | 0.9910 | — | — |
-| socaJEPA-96 | 0.0202 | 0.2070 | 0.2471 | 0.5927 | 0.0671 | 0.9798 | 0.8374 | 0.1424 |
+| **soca96 (`lq`)** | 0.0551 | **0.3456** | **0.2684** | **0.4192** | 0.0883 | 0.9449 | 0.7603 | **0.1846** |
+| soca96 (`sr_rope`) | 0.0202 | 0.2070 | 0.2471 | 0.5927 | 0.0671 | 0.9798 | 0.8374 | 0.1424 |
 | Uniform-64 | 0.0376 | 0.1808 | 0.2568 | 0.5810 | 0.0562 | 0.9624 | 0.9624 | 0.0000 |
 
 | Arm | Layer | self | agent | block | background | overlap | coarse | fine |
@@ -297,18 +306,25 @@ Layers are `[8, 9, 10, 11]` on all three encoders. `overlap` = tokens within rad
 | Uniform-64 | 9 | 0.0398 | 0.1821 | 0.2783 | 0.5523 | 0.0525 | 0.9602 | 0.0000 |
 | Uniform-64 | 10 | 0.0353 | 0.1560 | 0.3366 | 0.5411 | 0.0690 | 0.9647 | 0.0000 |
 | Uniform-64 | 11 | 0.0278 | 0.1738 | 0.2231 | 0.6297 | 0.0543 | 0.9722 | 0.0000 |
+| soca96 (`lq`) | 8 | 0.0643 | 0.1600 | 0.2577 | 0.5734 | 0.0553 | 0.8480 | 0.0877 |
+| soca96 (`lq`) | 9 | 0.0541 | 0.2939 | 0.2900 | 0.4411 | 0.0791 | 0.8009 | 0.1449 |
+| soca96 (`lq`) | 10 | 0.0268 | 0.5186 | 0.2382 | 0.3220 | 0.1056 | 0.7038 | 0.2694 |
+| soca96 (`lq`) | 11 | 0.0752 | 0.4099 | 0.2876 | 0.3404 | 0.1131 | 0.6884 | 0.2364 |
 
-- `[CLS]` attention is **not block-starved**: block-attending mass is `0.235` (Uniform-256), `0.247` (socaJEPA-96), `0.257` (Uniform-64), with agent mass `0.222` / `0.207` / `0.181` and ~`0.59` on background. `socaJEPA-96` routes `83.7%` of spatial attention to coarse tokens and `14.2%` to fine tokens.
+- `[CLS]` attention is **not block-starved**: `soca96 (learned_quadtree)` cuts background mass (`59.3% → 41.9%`), putting **`61.4%`** on agent+block (`34.6%` agent, `26.8%` block) vs. `45.7%` for `Uniform-256`, and lifts fine-token attention from `14.2% → 18.5%` (still `76.0%` coarse).
 
 #### 4.3.5 Split/Gaze Recall: Eval Mode (`m=8, m_rand=0`) vs Train Mode (`m_exploit=6, m_rand=2`)
 
 Live `socaJEPA-96` split recall on `2,514` val frames (`quadtree_b`, `num_splits=8`, `num_rand_splits=2`; only the split tokenizer toggled between modes, model remained in eval):
 
-| Mode / subset | Agent exact | Agent r1 | Block exact | Block r1 |
-| :--- | :---: | :---: | :---: | :---: |
-| Eval (`m_exploit=8, m_rand=0`) | `1.0000` | `1.0000` | **`0.7080`** | **`0.9654`** |
-| Train, exploit-only top-6 | `1.0000` | `1.0000` | `0.5708` | `0.9344` |
-| Train, full top-8 (`6 exploit + 2 rand`) | `1.0000` | `1.0000` | `0.5863` | `0.9519` |
+| Arm | Mode / subset | Agent exact | Agent r1 | Block exact | Block r1 |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `soca96 (sr_rope)` | Eval (`m_exploit=8, m_rand=0`) | `1.0000` | `1.0000` | **`0.7080`** | **`0.9654`** |
+| `soca96 (sr_rope)` | Train, exploit-only top-6 | `1.0000` | `1.0000` | `0.5708` | `0.9344` |
+| `soca96 (sr_rope)` | Train, full top-8 (`6 exploit + 2 rand`) | `1.0000` | `1.0000` | `0.5863` | `0.9519` |
+| `soca96 (lq)` | Eval (`m_exploit=8, m_rand=0`) | `1.0000` | `1.0000` | **`0.6396`** | **`0.9554`** |
+| `soca96 (lq)` | Train, exploit-only top-6 | `1.0000` | `1.0000` | `0.5342` | `0.9328` |
+| `soca96 (lq)` | Train, full top-8 (`6 exploit + 2 rand`) | `1.0000` | `1.0000` | `0.5481` | `0.9566` |
 
 - The 2 random splits in train mode **lower** live block recall (`0.708 → 0.586` exact, `0.965 → 0.952` r1), so the split-flicker hypothesis is weakened: eval-mode gaze already locks onto the block well, and training-time random splits slightly dilute recall. `Uniform-64` and `Uniform-256` have no split tokenizer (`split_recall = null`).
 
@@ -322,7 +338,19 @@ Live `socaJEPA-96` split recall on `2,514` val frames (`quadtree_b`, `num_splits
 | 7 | 512 | 0.931 | 0.813 / 0.472 | 0.255 | 0.459 / 0.189 | 0.783 / 0.701 / 0.686 | 0.010 | 0.593 / 0.560 | 43.0 |
 | 9 | 512 | 0.925 | 0.807 / 0.481 | 0.254 | 0.468 / 0.198 | 0.782 / 0.694 / 0.680 | 0.025 | 0.582 / 0.521 | 42.6 |
 
-- `Uniform-64` develops block-region orientation late (`block_coarse_mean` `0.606 → 0.782` pre-projector; `0.550 → 0.694` post; `0.520 → 0.680` aligned), while `[CLS]`/`l2_embed` remain weak. `socaJEPA-96`'s previously recorded sweep (`epoch_pusht_hjepa_l2_soca96_s42_ep*.json`) showed `block_fine_mean` `block_ori` `0.234 → 0.481 → 0.470` while `cls_post` (`-1.05 → -1.27`) and `l2_embed` (`-0.223 → -0.103`) never picked it up.
+- `Uniform-64` develops block-region orientation late (`block_coarse_mean` `0.606 → 0.782` pre-projector; `0.550 → 0.694` post; `0.520 → 0.680` aligned), while `[CLS]`/`l2_embed` remain weak. `socaJEPA-96 (sr_rope)`'s sweep showed `block_fine_mean` `block_ori` `0.234 → 0.481 → 0.470` while `cls_post` (`-1.05 → -1.27`) and `l2_embed` (`-0.223 → -0.103`) never picked it up.
+
+#### 4.3.7 `socaJEPA-96 (learned_quadtree)` Epoch Sweep (`epochs 1/3/5/7/9`, `frameskip=5`, `512` frames / `21` episodes, `--skip-nonlinear`)
+
+| Epoch | Frames | `agent_xy` `cls_pre` | `block_xy` `cls_pre` / `cls_post` | `block_xy` `fine` / `coarse` | `block_ori` `cls_pre` / `cls_post` | `block_ori` `fine` / `coarse` | `block_ori` `coarse` post / aligned | `block_ori` `l2` / `l2_tok` / `l2_blk` | `cls_post` circ MAE° |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | 512 | 0.972 | 0.759 / 0.641 | 0.785 / 0.896 | -0.059 / -0.632 | 0.254 / 0.627 | 0.445 / 0.394 | -0.026 / -0.062 / 0.379 | 51.6 |
+| 3 | 512 | 0.922 | 0.811 / 0.759 | 0.847 / 0.890 | 0.418 / -0.929 | 0.436 / 0.682 | 0.605 / 0.579 | 0.157 / 0.055 / 0.417 | 41.5 |
+| 5 | 512 | 0.915 | 0.809 / 0.775 | 0.845 / 0.858 | 0.610 / 0.200 | 0.600 / 0.740 | 0.616 / 0.591 | 0.227 / 0.124 / 0.394 | 30.2 |
+| 7 | 512 | 0.904 | 0.794 / 0.719 | 0.829 / 0.841 | 0.580 / 0.326 | 0.596 / 0.758 | 0.615 / 0.565 | 0.276 / 0.127 / 0.404 | 26.4 |
+| 9 | 512 | 0.900 | 0.785 / 0.700 | 0.821 / 0.834 | **0.582 / 0.358** | 0.607 / **0.759** | 0.612 / 0.564 | **0.283** / 0.132 / 0.415 | **25.7** |
+
+- Unlike `sr_rope`, `learned_quadtree` steadily transfers `block_ori` into `cls_post` (`-0.632 → 0.358`, MAE `51.6° → 25.7°`) and `l2_embed` (`-0.026 → 0.283`) right through epoch 9, while `block_coarse_mean` plateaus around ep 5–7 (`0.740 → 0.758 → 0.759`).
 
 #### 4.3.7 Decision-Gate Interpretation
 

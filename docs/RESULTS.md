@@ -5,6 +5,7 @@ Compiled empirical results across all Research Questions (**RQ1–RQ4**) and Sta
 - Technical spec: [spec.md](spec.md)
 - Experiment roadmap & status: [experiment_design.md](experiment_design.md)
 - Chronological engineering & run log: [EXPERIMENT_LOG.md](EXPERIMENT_LOG.md)
+- Public checkpoints (no token required): [`Hanifanrn/socaJEPA`](https://huggingface.co/Hanifanrn/socaJEPA) *(official `Uniform-256` baselines at [`jepa-world-models/h-jepa`](https://huggingface.co/jepa-world-models/h-jepa))*
 
 *Cells marked `—` are pending execution.*
 

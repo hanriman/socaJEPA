@@ -4,6 +4,8 @@
 
 Built directly on upstream [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) (`H-JEPA L2`) for exact 1-to-1 comparison against official pretrained `H-JEPA 2` (`Uniform-256`) checkpoints (`jepa-world-models/h-jepa`, seeds `42, 43, 44`).
 
+Trained **socaJEPA** checkpoints (public, no token required) are hosted at [`Hanifanrn/socaJEPA`](https://huggingface.co/Hanifanrn/socaJEPA).
+
 See [docs/spec.md](docs/spec.md) for the complete technical specification, [docs/RESULTS.md](docs/RESULTS.md) for compiled result tables and metrics, and [docs/EXPERIMENT_LOG.md](docs/EXPERIMENT_LOG.md) for the 19-run tracker.
 
 ## Architecture Highlights
@@ -27,6 +29,10 @@ export HJEPA_HOME=/path/to/hjepa_data
 ENVS="fourroom" bash scripts/download_datasets.sh
 ENVS="fourroom" bash scripts/download_eval_trajs.sh
 ENVS="fourroom" SEEDS="42 43 44" bash scripts/download_pretrained_ckpt.sh
+
+# Download or publish trained socaJEPA checkpoints (public, no token required)
+python -c "from huggingface_hub import snapshot_download; snapshot_download('Hanifanrn/socaJEPA', allow_patterns=['ckpts/fourroom/fourroom_hjepa_l2_soca96/seed42/**'], local_dir='$HJEPA_HOME')"
+python scripts/upload_ckpts_hf.py --repo-id Hanifanrn/socaJEPA --dry-run
 
 # Profile Uniform-256 vs. socaJEPA-96 VRAM, ms/step, and Level-1 GFLOPs
 python h_jepa/scripts/bench_vram_speed.py \

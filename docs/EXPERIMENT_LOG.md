@@ -4,6 +4,27 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-23 — Public Hugging Face Checkpoint Repo Published (`Hanifanrn/socaJEPA`)
+
+### Why & How
+- Published eval-ready trained **socaJEPA** checkpoints to a public Hugging Face model repo ([`Hanifanrn/socaJEPA`](https://huggingface.co/Hanifanrn/socaJEPA)) so Kaggle and Colab eval notebooks can pull runs directly with **no HF token required**.
+- Added [upload_ckpts_hf.py](../scripts/upload_ckpts_hf.py) to discover clean per-run files (`<model>_object.ckpt`, `normalizer.pt`, `config.yaml`, `resume_meta.json`, `train_efficiency.json`, `hydra/.hydra/overrides.yaml`, plus `metrics.yaml` / `eval_config.yaml` / `eval_environment.json` from `eval_l2_pymunk730` or `eval_l2`), auto-generate the `README.md` model card with SHA-256 checksums, and push everything in a single atomic commit (`HfApi.create_commit` with `CommitOperationAdd`).
+- Fixed legacy `resume_meta.json` metadata lookup to fall back to `config.yaml` for missing fields (`num_splits`, `coarse_idm_enabled`).
+
+### Uploaded Checkpoints (`5` runs, `43` files + `README.md`, `416.4 MB`)
+| Env | Model Arm | Seed | `pos_mode` / `readout` | `num_splits` / `coarse_idm` | SR% | Files / Size |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `fourroom` | `fourroom_hjepa_l2_soca96` | `42` | `sr_rope` / `cls` | `8` / `true` | `90.0%` (`eval_l2`) | `8` / `67.7 MB` |
+| `fourroom` | `fourroom_hjepa_l2_uniform64` | `42` | `sr_rope` / `cls` | `0` / `false` | `94.0%` (`eval_l2`) | `8` / `66.1 MB` |
+| `pusht` | `pusht_hjepa_l2_soca96` | `42` | `sr_rope` / `cls` | `8` / `true` | `34.0%` (`eval_l2_pymunk730`) | `9` / `94.7 MB` |
+| `pusht` | `pusht_hjepa_l2_soca96_learned_quadtree` | `42` | `learned_quadtree` / `cls` | `8` / `true` | `36.0%` (`eval_l2_pymunk730`) | `9` / `94.7 MB` |
+| `pusht` | `pusht_hjepa_l2_uniform64` | `42` | `sr_rope` / `cls` | `0` / `false` | `32.0%` (`eval_l2_pymunk730`) | `9` / `93.1 MB` |
+
+- **Excluded:** legacy `fourroom_hjepa_l2_rand96` (`0.0%` per-frame random split), official `Uniform-256` baselines (linked to [`jepa-world-models/h-jepa`](https://huggingface.co/jepa-world-models/h-jepa)), `lightning_resume/`, and intermediate `*_epoch_*.ckpt` files.
+- **Verification:** Unauthenticated `HfApi(token=False)` confirmed `private=False`, `gated=False`, and `45` total files (`.gitattributes` + `README.md` + `43` run files) with zero stray artifacts.
+
+---
+
 ## 2026-12-23 — Full Push-T L4 `socaJEPA-96` (`learned_quadtree + cls`, Seed `42`): `36.0%` SR, `1.54×` Faster, `block_ori` Collapse Fixed
 
 ### Run Configuration & Provenance

@@ -64,7 +64,8 @@ pytest h_jepa/tests -v
 - **Kaggle `T4 x2` (Single-arm mini smoke tests, fast pilots & standalone eval):**
   - `notebooks/kaggle/test/fourroom_mini_smoke_test.ipynb` *(fast 100k/250k-transition FourRoom mini smoke test; defaults `POS_MODE = "learned_quadtree"`, `READOUT_MODE = "cls"`)*
   - `notebooks/kaggle/test/pusht_10k_smoke_test.ipynb` *(1 arm per session via `Hanifanrn/pusht-10k`; defaults `POS_MODE = "learned_quadtree"`, `READOUT_MODE = "cls"`, toggleable to `"sr_rope"` / `"attn_pool"`, includes `probe_deep.py`)*
-  - `notebooks/kaggle/test/pusht_eval_only.ipynb` *(standalone Push-T 50-task eval-only runner with pinned `pymunk==7.3.0`)*
+  - `notebooks/kaggle/test/fourroom_eval_only.ipynb` *(standalone FourRoom `L2` eval + zero-shot RQ4 OOD `d=0..5` sweep pulling directly from public `Hanifanrn/socaJEPA` + official `jepa-world-models/h-jepa`, no token required)*
+  - `notebooks/kaggle/test/pusht_eval_only.ipynb` *(standalone Push-T 50-task eval-only runner with pinned `pymunk==7.3.0`; defaults to public `Hanifanrn/socaJEPA` via `HF_CKPT_SUBDIR`)*
 
 ### Notebook Runtime Notes
 
